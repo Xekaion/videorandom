@@ -260,7 +260,9 @@
 
   function translationRepairTitle(record) {
     const count = record?.transcript?.length ?? record?.transcriptCount ?? 0;
-    return `저장된 원문 ${count.toLocaleString()}구간과 시간을 그대로 사용해 한국어 번역만 복구합니다. 원문 구간 수는 늘어나지 않습니다. 원문이 부족하면 원문부터 다시 분석을 선택하세요.`;
+    const pending = subtitleCounts(record)?.pending;
+    const action = pending > 0 ? `검수된 번역을 보관하고 남은 ${pending.toLocaleString()}구간만 번역합니다.` : '한국어 번역만 복구합니다.';
+    return `저장된 원문 ${count.toLocaleString()}구간과 시간을 그대로 사용합니다. ${action} 원문 구간 수는 늘어나지 않습니다. 원문 음성이 빠졌으면 원문부터 다시 분석을 선택하세요.`;
   }
 
   async function enqueueRepair(record, operation, options) {
@@ -2671,10 +2673,11 @@
       && progress.totalCues === record.transcript?.length && Number.isSafeInteger(progress.completedCues)
       && progress.completedCues >= 0 && progress.completedCues <= progress.totalCues;
     const translationStatus = hasProgress ? `한국어 번역 ${progress.completedCues.toLocaleString()} / ${progress.totalCues.toLocaleString()}구간${progress.complete === true ? ' 완료' : progress.translationComplete === true ? ' · 번역 검수 완료' : ' · 진행 기록 보관됨'}${progress.sourceComplete === false ? ' · 원어 인식 확인 필요' : ''}` : '';
+    const sourceCount = Array.isArray(record.transcript) && record.transcript.length ? `인식된 원어 대사 ${record.transcript.length.toLocaleString()}구간` : '';
     if (!quality || typeof quality !== 'object') {
       const existingSubtitle = /^(?:sidecar|embedded):/.test(record.transcriptSource || '');
       notice.textContent = [existingSubtitle ? '기존 자막을 사용했습니다. 이 결과에는 새 음성 인식 모델·장치 기록이 없습니다.'
-        : record.transcript?.length ? '전체 음성 처리 확인 기록이 없습니다. 누락이 있으면 정확도 우선으로 복구 / 다시 분석하세요.' : '', translationStatus].filter(Boolean).join('\n');
+        : record.transcript?.length ? '전체 음성 처리 확인 기록이 없습니다. 누락이 있으면 정확도 우선으로 복구 / 다시 분석하세요.' : '', sourceCount, translationStatus].filter(Boolean).join('\n');
       notice.classList.toggle('hidden', !notice.textContent);
       notice.classList.remove('catalog-error');
       return;
@@ -2685,6 +2688,7 @@
     const duration = Number.isFinite(quality.duration) ? time(quality.duration) : time(record.duration);
     const actualSpeech = window.videoAnalysisProgress?.formatSpeechMetadata(quality) || '모델·장치 미확인';
     const lines = [`실제 음성 인식: ${actualSpeech} · 처리 ${processed} / ${duration}`];
+    if (sourceCount) lines.push(sourceCount);
     if (Number.isFinite(audit.speechSeconds) && Number.isFinite(audit.unresolvedSpeechSeconds)) {
       lines.push(`발화 검출 ${time(audit.speechSeconds)} · 대사와 맞지 않는 발화 ${time(audit.unresolvedSpeechSeconds)} · 구간 수만으로 전체 대사 인식 여부를 판단할 수 없습니다.`);
     }

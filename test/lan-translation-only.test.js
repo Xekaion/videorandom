@@ -103,6 +103,23 @@ test('translation upload rejects an attached audio file before calling any proce
   assert.equal(calls, 0);
 });
 
+test('a client transmits only source-bound saved translation progress for non-forced repairs', async t => {
+  const seen = [];
+  const f = await fixture(t, async pkg => { seen.push(pkg.record); return translated(pkg.record); });
+  const original = { ...translated(metadata()), id: 'f'.repeat(32), path: 'C:/synthetic-only/owned-neutral.mp4' };
+  const options = { remoteUrl: f.base, connectionCode: f.status.connectionCode, dataDir: f.dataDir,
+    operation: 'translation-only', subtitleQuality: 'accurate', transcriptLanguage: 'ja' };
+  await sendRemoteAnalysis(original, options);
+  assert.deepEqual(seen[0].subtitleTranslationPartial, original.subtitleTranslationPartial);
+  assert.equal(seen[0].subtitleTranslationProgress.sourceFingerprint, original.subtitleTranslationProgress.sourceFingerprint);
+  assert.equal(seen[0].subtitleTranslationProgress.sourceComplete, false);
+  await sendRemoteAnalysis(original, { ...options, forceTranslation: true });
+  assert.equal(seen[1].subtitleTranslationPartial, undefined);
+  const resume = { subtitleTranslationPartial: original.subtitleTranslationPartial,
+    subtitleTranslationProgress: { ...original.subtitleTranslationProgress, sourceFingerprint: 'e'.repeat(64) } };
+  assert.throws(() => validateMetadata(metadata({ resumeTranslation: resume })), /검수된 한국어 부분 자막/);
+});
+
 test('remote translation preserves exact local source, images, summaries, audit evidence and analysis date', async t => {
   let received;
   const f = await fixture(t, async pkg => {

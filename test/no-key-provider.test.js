@@ -1014,6 +1014,35 @@ test('translation-only repair resumes exact reviewed checkpoints without retrans
     assert.deepEqual(second.transcript, source);
 });
 
+test('translation-only repair uses saved sparse cues on a host with no matching checkpoint', async t => {
+    const source = Array.from({ length: 5 }, (_, index) => ({ id: 'cue-' + index, start: index, end: index + 0.75, text: '合成試験 ' + index }));
+    const { dataDir, record } = await fixture(t, { transcript: source, transcriptLanguage: 'ja', transcriptSource: 'audio:faster-whisper large-v3',
+        transcriptionQuality: fullQuality() });
+    const indexes = [0, 2, 4];
+    const saved = indexes.map(index => ({ ...source[index], text: '보관한 번역 ' + index }));
+    record.subtitleTranslationPartial = saved;
+    record.subtitleTranslationProgress = {
+        version: 2, cueIndexes: indexes, language: 'ko', totalCues: 5, completedCues: 3, complete: false,
+        translationComplete: false, sourceComplete: true, sourceFingerprint: require('../lib/subtitle-utils').sourceFingerprint(source)
+    };
+    const submitted = [];
+    const mocked = mockSpawn(async call => {
+        assert.equal(call.args[0], 'exec');
+        const marker = '자료 JSON:\n';
+        const input = JSON.parse(call.input.slice(call.input.lastIndexOf(marker) + marker.length));
+        submitted.push(input.subtitles.map(cue => cue.index));
+        await writeResponse(call, { subtitles: input.subtitles.map(cue => ({ index: cue.index, text: '복구한 번역 ' + cue.index })), terms: [] });
+    });
+    const result = await provider(mocked.spawnImpl).translateKoreanOnly(record, {
+        dataDir, subtitleQuality: 'accurate', resumeSavedTranslation: true
+    });
+    assert.deepEqual(submitted, [[1, 3], [1, 3]]);
+    assert.equal(result.subtitleTranslationProgress.translationComplete, true);
+    assert.deepEqual(result.subtitleTranslation.filter((_, index) => indexes.includes(index)), saved);
+    const files = await fs.promises.readdir(path.join(dataDir, 'checkpoints'));
+    assert.equal(files.some(name => /-translation-ko-v/.test(name)), false);
+});
+
 test('translation-only repair cannot promote unresolved or interrupted audio into complete subtitles', async t => {
     for (const processingComplete of [true, false]) {
         const { dataDir, record } = await fixture(t, { transcript: [{ id: 12, start: 1, end: 3, text: 'こんにちは。' }], transcriptLanguage: 'ja',
