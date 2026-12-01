@@ -92,12 +92,12 @@ test('after a healthy tail is durably saved, only unresolved timeout IDs are red
     const tailReview = f.calls.findIndex(call => call.review && call.start === 80);
     assert(tailReview >= 0, 'the healthy tail gets reviewed before returning to earlier gaps');
     const deferred = f.calls.slice(tailReview + 1);
-    assert.equal(deferred.length, 4, result.subtitleError);
+    assert.equal(deferred.length, 6, result.subtitleError);
     assert(deferred[0].savedWhenSpawned.includes('train-cue-100'), 'tail is already durable when deferred recovery starts');
     for (const review of [false, true]) {
         const requested = deferred.filter(call => call.review === review);
         assert(requested.every(call => call.count <= 8));
-        assert.deepEqual(requested.flatMap(call => call.indexes), range(20, 30));
+        assert.deepEqual(requested.flatMap(call => call.indexes), range(10, 30));
     }
     assert.equal(result.subtitleTranslationProgress.complete, true);
     assertCues(result, f.transcript, range(0, 101));
@@ -106,7 +106,7 @@ test('after a healthy tail is durably saved, only unresolved timeout IDs are red
 test('a deferred timeout waits for healthy fresh work before one smaller retry and leaves ordinary format gaps untouched', async t => {
     const f = await fixture(t, async call => {
         if (!call.review && call.start === 0) return skipDraftRows(call, index => index >= 10 && index < 30 || index === 79);
-        if (isKnownInitialTimeout(call) || !call.review && call.start === 20 && call.count === 8) return;
+        if (isKnownInitialTimeout(call) || !call.review && call.start === 10 && call.count === 8) return;
         if (!call.review && call.start === 79) return skipDraftRows(call, () => true);
         await call.respond();
     }, { profile: 'fast' });
@@ -114,12 +114,12 @@ test('a deferred timeout waits for healthy fresh work before one smaller retry a
     const tail = f.calls.findIndex(call => call.start === 80);
     assert(tail >= 0);
     const deferred = f.calls.slice(tail + 1);
-    assert.deepEqual(spans(deferred.slice(0, 2)), [[20, 8], [28, 2]], 'fresh work runs before the retry');
+    assert.deepEqual(spans(deferred.slice(0, 4)), [[10, 8], [18, 4], [22, 4], [26, 4]], 'fresh work runs before the retry');
     assert.deepEqual(deferred[0].kills, ['SIGTERM']);
     assert(deferred.slice(1).every(call => !call.kills.length));
-    const retried = deferred.slice(2);
+    const retried = deferred.slice(4);
     assert(retried.every(call => call.count <= 4), 'each retry is at most half the original timed-out group');
-    assert.deepEqual(retried.flatMap(call => call.indexes), range(20, 28), 'only failed IDs retry and each retries once');
+    assert.deepEqual(retried.flatMap(call => call.indexes), range(10, 18), 'only failed IDs retry and each retries once');
     const accepted = [...range(0, 79), ...range(80, 101)];
     assertCues(result, f.transcript, accepted);
     assert.deepEqual(result.subtitleTranslationProgress.cueIndexes, accepted);
@@ -144,7 +144,7 @@ test('healthy deferred recovery processes all 80 eligible IDs rather than stoppi
     assert.equal(result.subtitleTranslationProgress.complete, true);
 });
 
-test('a verified deferred group opens recovery for the timed-out final source span', async t => {
+test('the final sweep visits timed-out IDs from both ends after the first pass', async t => {
     const f = await fixture(t, async call => {
         if ((call.start < 80 || call.start >= 160) && call.count > 8) return;
         await call.respond();
@@ -154,7 +154,7 @@ test('a verified deferred group opens recovery for the timed-out final source sp
     assert(lastBaseRequest >= 0, 'the final source span timed out before the late pass');
     const deferred = f.calls.slice(lastBaseRequest + 1);
     const firstTrailing = deferred.findIndex(call => call.indexes.some(index => index >= 160));
-    assert(firstTrailing > 0, 'a trailing request is admitted only after verified deferred progress');
+    assert(firstTrailing > 0, 'the sweep visits earlier and trailing gaps in source order');
     assert(deferred[firstTrailing].savedWhenSpawned.includes('train-cue-0'));
     assert(deferred.every(call => call.count <= 8 && !call.kills.length));
     assert.deepEqual(deferred.flatMap(call => call.indexes).sort((a, b) => a - b), [...range(0, 80), ...range(160, 181)]);
@@ -162,13 +162,14 @@ test('a verified deferred group opens recovery for the timed-out final source sp
     assert.equal(result.subtitleTranslationProgress.complete, true);
 });
 
-test('consecutive empty deferred deadlines shrink 8→4→2→1 then stop without erasing the saved healthy tail', async t => {
+test('consecutive empty deferred deadlines switch to broader requests and visit every gap once', async t => {
     const f = await fixture(t, async call => { if (call.start >= 80) await call.respond(); }, { profile: 'fast' });
     const result = await f.run();
     const tail = f.calls.findIndex(call => call.start === 80);
     assert(tail >= 0);
     const deferred = f.calls.slice(tail + 1);
-    assert.deepEqual(spans(deferred), [[0, 8], [8, 4], [12, 2], [14, 1]]);
+    assert.deepEqual(spans(deferred), [[0, 8], [8, 4], [12, 2], [14, 1], [15, 32], [47, 32], [79, 1]]);
+    assert.deepEqual(deferred.flatMap(call => call.indexes), range(0, 80));
     assert(deferred.every(call => call.kills.length === 1));
     assertCues(result, f.transcript, range(80, 101));
     assert.equal(result.subtitleTranslationProgress.processingComplete, true);
@@ -176,12 +177,12 @@ test('consecutive empty deferred deadlines shrink 8→4→2→1 then stop withou
     assert.equal(classifyQueueRecord(result, { catalogSaved: true }).canContinue, true);
 });
 
-test('an exhausted trailing batch is not late-rechecked without a later healthy source batch', async t => {
-    const f = await fixture(t, async call => { if (call.start < 80) await call.respond(); }, { profile: 'fast' });
+test('a timed-out trailing batch is recovered even without a healthy batch after it', async t => {
+    const f = await fixture(t, async call => { if (call.start < 80 || call.count <= 8) await call.respond(); }, { profile: 'fast' });
     const result = await f.run();
-    assert.deepEqual(spans(f.calls), [[0, 80], [80, 21], [80, 11], [91, 10]]);
-    assertCues(result, f.transcript, range(0, 80));
-    assert.equal(result.subtitleDiagnostic.code, 'SUBTITLE_CUES_PENDING');
+    assert.deepEqual(spans(f.calls), [[0, 80], [80, 21], [80, 8], [88, 8], [96, 5]]);
+    assertCues(result, f.transcript, range(0, 101));
+    assert.equal(result.subtitleTranslationProgress.complete, true);
 });
 
 test('authentication failure on the following source batch stops before the deferred pass', async t => {
@@ -195,5 +196,5 @@ test('authentication failure on the following source batch stops before the defe
     assert.equal(f.calls.at(-1).start, 80, 'no later requests may run after genuine authentication failure');
     assert.equal(result.subtitleDiagnostic.code, 'PROVIDER_AUTH');
     assert.equal(classifyQueueRecord(result, { catalogSaved: true }).canContinue, false);
-    assertCues(result, f.transcript, [...range(0, 20), ...range(30, 80)]);
+    assertCues(result, f.transcript, [...range(0, 10), ...range(30, 80)]);
 });

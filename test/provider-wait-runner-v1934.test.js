@@ -109,7 +109,8 @@ test('a stopped slow second draft preserves the reviewed checkpoint and releases
   const f = await fixture(t, async (call, number) => { if (number < 3) await call.respond(); },
     { count: 81, provider: { translationRequestTimeoutMs: 80 } });
   const result = await f.run();
-  assert.equal(f.calls.length, 3, 'a timed-out request is not replayed');
+  assert.deepEqual(f.calls.map(call => call.indexes), [cueRange(0, 80), cueRange(0, 80), [80], [80]],
+    'only the timed-out cue receives one end-of-source retry');
   assertTraversedGap(result, f.record.transcript, cueRange(0, 80));
   assert.deepEqual(result.transcript, f.record.transcript);
   const checkpoint = JSON.parse(await fs.readFile(path.join(f.dataDir, 'checkpoints', 'owned-wait-ko.json'), 'utf8'));
@@ -129,7 +130,9 @@ for (const reviewTimeout of [false, true]) test(`an owned ${reviewTimeout ? 'rev
   assert.deepEqual(original.indexes, cueRange(0, 80));
   assert.deepEqual(original.kills, ['SIGTERM']);
   assert(original.closed);
-  assert(recovered.every(call => call.count <= 20 && call.kills.length === 0), 'only smaller requests may recover the deadline');
+  assert(recovered.every(call => call.count <= 8 && call.kills.length === 0), 'only smaller requests may recover the deadline');
+  const tailReview = f.calls.findIndex(call => call.review && call.indexes.includes(100));
+  assert(f.calls.indexOf(recovered[0]) > tailReview, 'the first pass reviews the tail before revisiting timeouts');
   assert.deepEqual(recovered.flatMap(call => call.indexes), cueRange(0, 80));
   assert(f.calls.some(call => call.review && call.indexes.includes(100)), 'the final source cue was explicitly reviewed');
   assert.equal(result.subtitleRepairStatus, 'completed', result.subtitleError);
@@ -145,8 +148,8 @@ test('a timed-out targeted draft correction keeps valid rows and resumes only re
     if (recoveringFromSavedGap) await call.respond();
     else if (!call.review && call.start === 0 && call.count === 80) {
       await call.respond(answer => ({ ...answer, subtitles: answer.subtitles.filter(cue => cue.index < 10 || cue.index >= 30) }));
-    } else if (!call.review && ((call.start === 10 && call.count === 20) || (call.start === 20 && [10, 8].includes(call.count))
-        || (call.start === 28 && call.count === 2))) {
+    } else if (!call.review && ((call.start === 10 && call.count === 20) || (call.start === 18 && call.count === 8)
+        || (call.start === 26 && call.count === 4))) {
       return;
     } else await call.respond();
   }, { count: 101, provider: { translationRequestTimeoutMs: 170 } });
@@ -154,21 +157,21 @@ test('a timed-out targeted draft correction keeps valid rows and resumes only re
   const result = await f.run();
   const firstDrafts = f.calls.filter(call => !call.review && call.start < 80);
   assert.deepEqual(firstDrafts.map(call => [call.start, call.count, call.kills.length]),
-    [[0, 80, 0], [10, 20, 1], [10, 10, 0], [20, 10, 1], [20, 8, 1], [28, 2, 1]]);
-  assert(f.calls.indexOf(f.calls.find(call => call.review && call.indexes.includes(100))) < f.calls.indexOf(firstDrafts.at(-2)),
+    [[0, 80, 0], [10, 20, 1], [10, 8, 0], [18, 8, 1], [26, 4, 1]]);
+  assert(f.calls.indexOf(f.calls.find(call => call.review && call.indexes.includes(100))) < f.calls.indexOf(firstDrafts[2]),
     'independent healthy tail is reviewed before the bounded late attempts');
-  const accepted = [...cueRange(0, 20), ...cueRange(30, 101)];
+  const accepted = [...cueRange(0, 18), ...cueRange(30, 101)];
   assertTraversedGap(result, source, accepted);
   const deadlines = f.diagnostics.filter(event => event.code === 'SUBTITLE_BATCH_DEADLINE');
   assert.deepEqual(deadlines.map(event => [event.startCue, event.endCue, event.expectedCues, event.event, event.level,
     event.providerDeadlineScope, event.providerProcessStopped]), [
     [11, 30, 20, 'stage', 'warning', 'translation-request', true],
-    [21, 30, 10, 'stage', 'warning', 'translation-request', true],
-    [21, 28, 8, 'stage', 'warning', 'translation-request', true],
-    [29, 30, 2, 'stage', 'warning', 'translation-request', true]
+    [19, 26, 8, 'stage', 'warning', 'translation-request', true],
+    [27, 30, 4, 'stage', 'warning', 'translation-request', true]
   ]);
   assert.doesNotMatch(JSON.stringify(deadlines), /PRIVATE_PROVIDER_ID|列車|열차|"text"|thread_id/);
-  assert.deepEqual(f.calls.filter(call => call.review).flatMap(call => call.indexes), accepted, 'provisional drafts are never committed without their review');
+  assert.deepEqual(f.calls.filter(call => call.review).flatMap(call => call.indexes).sort((a, b) => a - b), accepted,
+    'provisional drafts are never committed without their review');
   const checkpoint = JSON.parse(await fs.readFile(path.join(f.dataDir, 'checkpoints', 'owned-wait-ko.json'), 'utf8'));
   assert.deepEqual(checkpoint.cueIndexes, accepted);
   assert.deepEqual(checkpoint.subtitles.map(cue => cue.id), accepted.map(index => source[index].id));
@@ -178,7 +181,7 @@ test('a timed-out targeted draft correction keeps valid rows and resumes only re
   const resumed = await f.run();
   assert.equal(resumed.subtitleTranslationProgress.complete, true);
   assertCueIdentity(resumed, source, cueRange(0, source.length));
-  assert.deepEqual(f.calls.slice(firstAttemptCount).map(call => call.indexes), [cueRange(20, 30), cueRange(20, 30)],
+  assert.deepEqual(f.calls.slice(firstAttemptCount).map(call => call.indexes), [cueRange(18, 30), cueRange(18, 30)],
     'the exact missing IDs are drafted and reviewed without replaying earlier verified cues');
 });
 
@@ -211,20 +214,14 @@ test('a verified prefetched draft deadline keeps the overlapping review and reco
   assert(f.calls.every(call => call.closed));
 });
 
-test('two empty source batches trigger bounded fresh probes and do not claim the rest was processed', async t => {
+test('consecutive timeouts visit every source cue once per pass without fabricating translations', async t => {
   const f = await fixture(t, () => {}, { count: 241, provider: { translationRequestTimeoutMs: 90 } });
   const result = await f.run();
-  const fullBatches = f.calls.filter(call => call.count === 80);
-  assert.deepEqual(fullBatches.map(call => call.start), [0, 80]);
-  assert(f.calls.length > fullBatches.length, 'a smaller request was tried before concluding there was no progress');
-  assert(f.calls.length <= fullBatches.length + 8, 'timeouts cannot exhaust an unbounded series of extra calls');
-  assert.deepEqual(f.calls.filter(call => call.start >= 160).map(call => [call.start, call.count]), [[160, 16], [176, 8]]);
-  assert(f.calls.every(call => call.indexes.every(index => index < 184) && call.closed && call.kills.length === 1));
-  assert.equal(result.subtitleDiagnostic.code, 'PROVIDER_REQUEST_DEADLINE');
-  assert.equal(result.subtitleDiagnostic.providerProcessStopped, true);
-  assert.equal(result.subtitleTranslationProgress.completedCues, 0);
-  assert.notEqual(result.subtitleTranslationProgress.processingComplete, true);
-  assert.equal(classifyQueueRecord(result, { catalogSaved: true }).canContinue, true);
+  const source = f.calls.slice(0, 5), final = f.calls.slice(5);
+  assert.deepEqual(source.map(call => [call.start, call.count]), [[0, 80], [80, 80], [160, 16], [176, 8], [184, 57]]);
+  for (const pass of [source, final]) assert.deepEqual(pass.flatMap(call => call.indexes), cueRange(0, 241));
+  assert(f.calls.every(call => call.closed && call.kills.length === 1));
+  assertTraversedGap(result, f.record.transcript, []);
 });
 
 test('a healthy forward probe after consecutive timeouts saves the tail and recovers earlier holes', async t => {
@@ -245,7 +242,30 @@ test('a healthy forward probe after consecutive timeouts saves the tail and reco
   assertCueIdentity(result, f.record.transcript, cueRange(0, 193));
 });
 
-test('the immediate recovery budget does not cap a healthy final sweep of the exact remaining IDs', async t => {
+test('for 1003 cues even two stalled forward probes cannot stop the tail, and only their unapproved cues return at the end', async t => {
+  let tailReviewed = false;
+  const f = await fixture(t, async call => {
+    if (!tailReviewed && !call.review && call.start >= 288 && call.start < 440) return;
+    await call.respond();
+    if (call.review && call.indexes.includes(1002)) tailReviewed = true;
+  }, { count: 1003, provider: { translationRequestTimeoutMs: 200 } });
+  const source = structuredClone(f.record.transcript);
+  const result = await f.run();
+  const tail = f.calls.findIndex(call => call.review && call.indexes.includes(1002));
+  assert(tail > 0, 'a verified review reaches the exact final cue');
+  const first = f.calls.slice(0, tail).filter(call => !call.review);
+  assert.deepEqual(first.flatMap(call => call.indexes), cueRange(0, 1003));
+  const stalled = first.filter(call => call.kills.length);
+  assert(stalled.length >= 4, 'two empty base batches and two forward probes actually time out');
+  const missing = stalled.flatMap(call => call.indexes);
+  for (const review of [false, true]) {
+    assert.deepEqual(f.calls.slice(tail + 1).filter(call => call.review === review).flatMap(call => call.indexes), missing);
+  }
+  assert.equal(result.subtitleTranslationProgress.complete, true);
+  assertCueIdentity(result, source, cueRange(0, 1003));
+});
+
+test('a healthy final sweep recovers more than eight groups without replaying the verified source', async t => {
   const f = await fixture(t, async call => {
     if (!call.review && call.start < 240 && call.count === 80) return;
     await call.respond();
@@ -253,14 +273,14 @@ test('the immediate recovery budget does not cap a healthy final sweep of the ex
   const result = await f.run();
   const tailReview = f.calls.findIndex(call => call.review && call.indexes.includes(320));
   assert(tailReview >= 0);
-  const immediate = f.calls.slice(0, tailReview).filter(call => !call.review && call.start < 240 && call.count < 80);
-  assert.equal(immediate.length, 8);
-  assert.deepEqual(immediate.flatMap(call => call.indexes), cueRange(0, 160));
+  const firstDrafts = f.calls.slice(0, tailReview).filter(call => !call.review);
+  assert.deepEqual(firstDrafts.flatMap(call => call.indexes), cueRange(0, 321));
+  const gaps = firstDrafts.filter(call => call.kills.length).flatMap(call => call.indexes);
   const late = f.calls.slice(tailReview + 1);
   const lateDrafts = late.filter(call => !call.review), lateReviews = late.filter(call => call.review);
-  assert.equal(lateDrafts.length, 10);
+  assert.equal(lateDrafts.length, 30);
   assert(lateDrafts.every(call => call.count === 8));
-  assert.deepEqual(lateDrafts.flatMap(call => call.indexes), cueRange(160, 240));
+  assert.deepEqual(lateDrafts.flatMap(call => call.indexes), gaps);
   assert.deepEqual(lateReviews.map(call => call.indexes), lateDrafts.map(call => call.indexes));
   assert.equal(result.subtitleTranslationProgress.complete, true);
   assertCueIdentity(result, f.record.transcript, cueRange(0, 321));
@@ -302,16 +322,16 @@ test('a child with confirmed exit and missing close drains within a bounded grac
     { provider: { translationRequestTimeoutMs: 25 } });
   const result = await f.run();
   assertTraversedGap(result, f.record.transcript, []);
-  assert.equal(f.calls.length, 1);
-  assert.deepEqual(f.calls[0].kills, ['SIGTERM']);
+  assert.equal(f.calls.length, 2);
+  assert(f.calls.every(call => call.kills.length === 1 && call.kills[0] === 'SIGTERM'));
 });
 
 test('an actual owned inert child exits before deadline continuation is granted', async t => {
   const f = await fixture(t, () => {}, { realChild: true, provider: { translationRequestTimeoutMs: 250, providerStopGraceMs: 100 } });
   const result = await f.run();
   assertTraversedGap(result, f.record.transcript, []);
-  assert.equal(f.calls.length, 1);
-  assert.throws(() => process.kill(f.calls[0].child.pid, 0), error => error.code === 'ESRCH');
+  assert.equal(f.calls.length, 2);
+  for (const call of f.calls) assert.throws(() => process.kill(call.child.pid, 0), error => error.code === 'ESRCH');
   assert.deepEqual(await fs.readdir(path.join(f.dataDir, 'tmp')), []);
 });
 

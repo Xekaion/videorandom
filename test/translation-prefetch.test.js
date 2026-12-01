@@ -118,7 +118,9 @@ test('a verified long-job turn can isolate a stalled draft before its full deadl
     const deadline = f.events.find(event => event.code === 'SUBTITLE_BATCH_DEADLINE' && event.startCue === 33);
     assert.equal(deadline?.providerActivity, 'turn-started');
     assert.equal(deadline?.executionDeadlineMs, 2000);
-    assert(f.calls.some(call => !call.review && call.start === 32 && call.count === 16));
+    const tail = f.calls.findIndex(call => call.review && call.input.subtitles.some(cue => cue.index === 639));
+    const retry = f.calls.findIndex(call => !call.review && call.start === 32 && call.count === 8);
+    assert(tail > 0 && retry > tail);
     assert.equal(result.subtitleRepairStatus, 'completed', result.subtitleError);
     assert.equal(result.subtitleTranslation.length, 640);
     await f.assertDrained();
