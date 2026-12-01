@@ -24,6 +24,8 @@ DLL_LIBRARY_HANDLES = []
 DLL_LIBRARY_PATHS = set()
 GPU_PARALLEL_MIN_FREE_MIB = 4096
 GPU_PARALLEL_RESERVE_MIB = 2048
+LONG_ACOUSTIC_RECHECK_SECONDS = 45 * 60
+WHISPER_INPUT_SECONDS = 30.0
 
 
 def nvidia_smi_executable(environment=None, platform=None):
@@ -880,13 +882,38 @@ def recovery_plan(targets, duration, maximum=30.0, context=3.0):
     return plan
 
 
-def recovery_input_windows(targets, duration, sample_rate):
+def recovery_input_windows(targets, duration, sample_rate, maximum=30.0):
     windows = []
-    for start, end, core_start, core_end in recovery_plan(targets, duration):
+    for start, end, core_start, core_end in recovery_plan(targets, duration, maximum=maximum):
         left = round(start * sample_rate)
         right = round(end * sample_rate)
         windows.append((left / sample_rate, right / sample_rate, core_start, core_end))
     return windows
+
+
+def plan_acoustic_recovery(primary, acoustic, duration, sample_rate, *, bounded=True):
+    targets = merge_intervals(primary + acoustic, duration)
+    acoustic_only = uncovered_intervals(acoustic, primary, duration)
+    dense = (bounded and duration >= LONG_ACOUSTIC_RECHECK_SECONDS
+             and sum(end - start for start, end in acoustic_only) >= 0.2 * duration
+             and os.environ.get('VIDEORANDOM_ASR_FULL_ACOUSTIC_RECHECK') != '1')
+    if not dense:
+        windows = recovery_input_windows(targets, duration, sample_rate)
+        return windows, range(len(windows)), []
+
+    # Six seconds of context plus a 24-second owned core fit one Whisper
+    # encoder input. A 30-second core plus context can need a second encode.
+    windows = recovery_input_windows(targets, duration, sample_rate, maximum=WHISPER_INPUT_SECONDS - 6)
+    required = RecoveryTargetIndex(merge_intervals(primary, duration, padding=1.5))
+    optional = [index for index, (_, _, start, end) in enumerate(windows) if not required.overlaps(start, end, minimum=0.0)]
+    slots = min(len(optional), int(min(duration * 0.2, 18 * 60) / WHISPER_INPUT_SECONDS))
+    # Sample across the recording so a noisy opening cannot consume the
+    # allowance for all later candidates. Required windows do not use it.
+    retained = {optional[((2 * slot + 1) * len(optional)) // (2 * slots)] for slot in range(slots)}
+    deferred = set(optional) - retained
+    picked = [index for index in range(len(windows)) if index not in deferred]
+    return ([windows[index] for index in picked], picked,
+            [(windows[index][2], windows[index][3]) for index in sorted(deferred)])
 
 
 def rebuild_word_cues(words, templates, duration):
@@ -933,13 +960,13 @@ class RecoveryTargetIndex:
         index = bisect_right(self.starts, point) - 1
         return index >= 0 and self.ends[index] >= point
 
-    def overlaps(self, start, end):
-        if any(min(end, right) - max(start, left) > 0.001 for left, right in self.unordered):
+    def overlaps(self, start, end, minimum=0.001):
+        if any(min(end, right) - max(start, left) > minimum for left, right in self.unordered):
             return True
         index = bisect_left(self.starts, end) - 1
         while index >= 0 and self.ends[index] > start:
             left, right = self.intervals[index]
-            if min(end, right) - max(start, left) > 0.001:
+            if min(end, right) - max(start, left) > minimum:
                 return True
             index -= 1
         return False
@@ -1485,7 +1512,7 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
                     warnings.append(warning)
                     emitter({'type': 'warning', 'message': warning})
     unresolved, rechecked, budget = [], 0.0, 0.0
-    acoustic_gaps = []
+    acoustic_gaps, deferred_acoustic, deferred_seconds = [], [], 0.0
     opening_end = 0.0
     raw_gaps = []
     unresolved_gaps, boundary_ranges = [], []
@@ -1507,11 +1534,9 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
             if leading >= 2:
                 opening_end = min(90.0, leading, duration)
         opening = [(0.0, opening_end)] if opening_end else []
-        targets = merge_intervals(gaps + uncertain + acoustic_gaps + opening, duration)
-        # All cores are examined, with context across internal cuts rather than
-        # truncated phonemes. Thirty-second cores plus three seconds per side
-        # cost at most 1.2 audio-durations. Count actual decoded samples.
-        windows = recovery_input_windows(targets, duration, sample_rate)
+        primary = gaps + uncertain + opening
+        targets = merge_intervals(primary + acoustic_gaps, duration)
+        windows, window_ids, deferred_acoustic = plan_acoustic_recovery(primary, acoustic_gaps, duration, sample_rate, bounded=audit_available)
         budget = sum(end - start for start, end, _, _ in windows)
         recovery_cues = []
         target_index = RecoveryTargetIndex(targets)
@@ -1537,7 +1562,7 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
                 candidates.extend(cue for cue in selected if acoustic_detector is None
                     or original_targets.overlaps(cue['start'], cue['end'])
                     or cue.get('words') and high_confidence(cue))
-            recovery_cues.extend({**cue, '_window': window, '_boundary': core_start} for cue in candidates)
+            recovery_cues.extend({**cue, '_window': window_ids[window], '_boundary': core_start} for cue in candidates)
             rechecked += end - start
             emitter({'type': 'progress', 'phase': 'recovery', 'completedSeconds': duration,
                      'totalSeconds': duration, 'percent': 84.0 + 14.0 * rechecked / max(1.0, budget),
@@ -1554,6 +1579,14 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
                       for start, end in review_gaps(unresolved_gaps)]
         acoustic_gaps = uncovered_intervals(acoustic,
             coverage_for(cues, duration, padding=0.08) + speech, duration, minimum=0.06)
+        if deferred_acoustic:
+            remaining = sum(end - start for start, end in acoustic_gaps)
+            already_rechecked = uncovered_intervals(acoustic_gaps, deferred_acoustic, duration)
+            deferred_seconds = max(0.0, remaining - sum(end - start for start, end in already_rechecked))
+            if deferred_seconds > 0.001:
+                warning = f'장편 영상에서 발화로 분류되지 않은 음향 후보 중 {deferred_seconds:.1f}초는 1차 인식과 음향 검사만 마쳤습니다. 이 범위는 음향 재인식이 보류되어 미확인으로 표시합니다.'
+                warnings.append(warning)
+                emitter({'type': 'warning', 'message': warning})
         unresolved.extend({'start': start, 'end': end, 'reason': 'possible_missing_audio'}
                           for start, end in acoustic_gaps)
         if not acoustic_available:
@@ -1570,7 +1603,7 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
         if not audit_available:
             unresolved.append({'start': 0.0, 'end': duration, 'reason': 'audit_unavailable'})
         if unresolved:
-            warning = f'다시 확인한 뒤에도 음성 누락 또는 낮은 신뢰도가 의심되는 구간 {len(unresolved)}개가 남았습니다. 해당 구간은 임의의 대사로 채우지 않았습니다.'
+            warning = f'음성 누락 또는 낮은 신뢰도가 의심되는 구간 {len(unresolved)}개가 남았습니다. 해당 구간은 임의의 대사로 채우지 않았습니다.'
             warnings.append(warning)
             emitter({'type': 'warning', 'message': warning})
     if boundary_ranges:
@@ -1594,6 +1627,7 @@ def transcribe_audio(model, audio, *, profile='accurate', model_name=None, langu
     audit = {'complete': audit_available and acoustic_available and not unresolved, 'speechSeconds': sum(end - start for start, end in speech),
              'acousticCandidateSeconds': sum(end - start for start, end in acoustic),
              'unresolvedAcousticSeconds': sum(end - start for start, end in acoustic_gaps),
+             **({'deferredAcousticSeconds': deferred_seconds} if profile == 'accurate' and deferred_seconds > 0.001 else {}),
              'openingRecheckedSeconds': opening_end,
              'uncoveredSpeechSeconds': sum(end - start for start, end in raw_gaps),
              'unresolvedSpeechSeconds': sum(end - start for start, end in unresolved_gaps),

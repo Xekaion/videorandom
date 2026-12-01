@@ -166,6 +166,54 @@ class BlindspotTests(unittest.TestCase):
         self.assertTrue(all(end - start <= 36 for start, end, _, _ in plan))
         self.assertLessEqual(sum(end - start for start, end, _, _ in plan), 7200 * 1.2)
 
+    def test_dense_long_acoustic_recheck_keeps_every_required_part_and_spreads_optional_work(self):
+        duration = 7200
+        primary = [(0, 90), (185.2, 187.3), (3531, 3554), (7179, 7199)]
+        acoustic = [(start, start + 14) for start in range(1, 7181, 21)]
+        with patch.dict(ASR.os.environ, {'VIDEORANDOM_ASR_FULL_ACOUSTIC_RECHECK': '0'}):
+            windows, indexes, deferred = ASR.plan_acoustic_recovery(primary, acoustic, duration, 16000)
+            all_windows, _, skipped = ASR.plan_acoustic_recovery(primary, acoustic, duration, 16000, bounded=False)
+        self.assertTrue(deferred)
+        self.assertFalse(skipped)
+        owned = [(start, end) for _, _, start, end in windows]
+        self.assertEqual(ASR.uncovered_intervals(primary, owned, duration), [])
+        self.assertTrue(all(round((right - left) * 16000) <= 30 * 16000 for left, right, _, _ in windows))
+        self.assertEqual(indexes, sorted(set(indexes)))
+        self.assertGreater(max(indexes) - min(indexes), 200)
+        self.assertLess(len(windows), len(all_windows) * 0.3)
+        with patch.dict(ASR.os.environ, {'VIDEORANDOM_ASR_FULL_ACOUSTIC_RECHECK': '1'}):
+            self.assertEqual(ASR.plan_acoustic_recovery(primary, acoustic, duration, 16000)[0], all_windows)
+
+    def test_short_or_sparse_recordings_keep_the_complete_acoustic_plan(self):
+        for duration, acoustic in [(120, [(0, 100)]), (7200, [(6900, 6910)])]:
+            primary = [(5, 7)]
+            windows, indexes, deferred = ASR.plan_acoustic_recovery(primary, acoustic, duration, 16000)
+            self.assertFalse(deferred)
+            self.assertEqual(windows, ASR.recovery_input_windows(primary + acoustic, duration, 16000))
+            self.assertEqual(list(indexes), list(range(len(windows))))
+
+    def test_deferred_acoustics_stay_unresolved_after_a_complete_first_pass(self):
+        duration, sample_rate = 3600, 20
+        calls, events = [], []
+
+        class Model:
+            def transcribe(self, audio, **options):
+                calls.append((len(audio), options))
+                return iter([]), None
+
+        with patch.dict(ASR.os.environ, {'VIDEORANDOM_ASR_FULL_ACOUSTIC_RECHECK': '0'}):
+            _, quality = ASR.transcribe_audio(Model(), np.zeros(duration * sample_rate),
+                language='ja', sample_rate=sample_rate, speech_detector=lambda *_: [],
+                acoustic_detector=lambda *_: [(0, duration)], emitter=events.append)
+        audit = quality['audit']
+        self.assertTrue(quality['processingComplete'])
+        self.assertFalse(audit['complete'])
+        self.assertEqual(audit['unresolvedAcousticSeconds'], duration)
+        self.assertGreater(audit['deferredAcousticSeconds'], 0)
+        self.assertTrue(all(length <= 30 * sample_rate for length, options in calls
+                            if options.get('no_speech_threshold', 0) is None))
+        self.assertEqual(events[-1]['quality']['audit'], audit)
+
     def test_front_probe_runs_even_when_both_activity_detectors_miss(self):
         calls = []
         class Model:

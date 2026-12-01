@@ -13,7 +13,7 @@ const response = call => ({ subtitles: call.input.subtitles.map(cue => ({ index:
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
-async function fixture(t, { count = 480, environment = {}, handler, onCheckpoint, onDiagnostic, signal, quality = 'accurate', now } = {}) {
+async function fixture(t, { count = 480, environment = {}, handler, onCheckpoint, onDiagnostic, signal, quality = 'accurate', now, providerOptions } = {}) {
     const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'videorandom-translation-prefetch-'));
     t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
     const transcript = Array.from({ length: count }, (_, index) => ({ id: `synthetic-${index}`, start: index * 6 + 0.25,
@@ -59,7 +59,8 @@ async function fixture(t, { count = 480, environment = {}, handler, onCheckpoint
         }));
         return child;
     };
-    const instance = createNoKeyProvider({ spawnImpl, environment: { VIDEORANDOM_CODEX: 'owned-synthetic-codex', ...environment }, platform: 'win32', ...(now ? { now } : {}) });
+    const instance = createNoKeyProvider({ spawnImpl, environment: { VIDEORANDOM_CODEX: 'owned-synthetic-codex', ...environment },
+        platform: 'win32', ...(now ? { now } : {}), ...providerOptions });
     const run = options => instance.translateKoreanOnly(record, { dataDir, subtitleQuality: quality, signal,
         onCheckpoint: async value => { commits.push(value.subtitleTranslationProgress?.completedCues || 0); if (onCheckpoint) await onCheckpoint(value); },
         onDiagnostic: value => { events.push(value); if (onDiagnostic) onDiagnostic(value); }, ...options });
@@ -78,7 +79,7 @@ test('steady model replies widen only future requests, then a slow review restor
         call.child.stdout.write('{"type":"turn.started"}\n');
         if (call.review && call.count === 64 && slowStart === undefined) {
             slowStart = call.start;
-            clock += 14000;
+            clock += 20000;
         } else clock += 1600;
         return call.review ? { approvedIndexes: call.input.subtitles.map(cue => cue.index), corrections: [], terms: [] } : response(call);
     } });
@@ -92,8 +93,34 @@ test('steady model replies widen only future requests, then a slow review restor
     assert(draft.some(([, count]) => count === 48));
     assert(Number.isInteger(slowStart));
     assert(draft.filter(([start]) => start > slowStart).slice(0, 2).some(([, count]) => count === 32));
+    assert(draft.some(([, count]) => count === 80));
     assert(f.calls.length < 2 * Math.ceil(f.transcript.length / 32));
     assert.equal(f.peak, 2);
+    await f.assertDrained();
+});
+
+test('a verified long-job turn can isolate a stalled draft before its full deadline', async t => {
+    let clock = 0, stuck;
+    const f = await fixture(t, { count: 640, now: () => clock,
+        providerOptions: { translationStalledTurnMs: 2000, translationRequestTimeoutMs: 15000 },
+        async handler(call) {
+            call.child.stdout.write('{"type":"turn.started"}\n');
+            if (!call.review && call.start === 32 && call.count === 32 && !stuck) {
+                stuck = call;
+                clock += 3000;
+                await call.cancelled;
+            } else clock += 1600;
+            return call.review ? { approvedIndexes: call.input.subtitles.map(cue => cue.index), corrections: [], terms: [] } : response(call);
+        }
+    });
+    const result = await f.run();
+    assert.equal(stuck?.killed, true);
+    const deadline = f.events.find(event => event.code === 'SUBTITLE_BATCH_DEADLINE' && event.startCue === 33);
+    assert.equal(deadline?.providerActivity, 'turn-started');
+    assert.equal(deadline?.executionDeadlineMs, 2000);
+    assert(f.calls.some(call => !call.review && call.start === 32 && call.count === 16));
+    assert.equal(result.subtitleRepairStatus, 'completed', result.subtitleError);
+    assert.equal(result.subtitleTranslation.length, 640);
     await f.assertDrained();
 });
 

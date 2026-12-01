@@ -13,7 +13,7 @@ test('independent acoustic review recovers VAD blind spots without fabricated cu
   if (result.error?.code === 'ENOENT') { t.skip('Python is unavailable.'); return; }
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /Ran 18 tests/);
+  assert.match(result.stderr, /Ran 21 tests/);
 });
 
 test('acoustic audit metadata survives normalization without certifying unresolved sound', () => {
@@ -25,7 +25,11 @@ test('acoustic audit metadata survives normalization without certifying unresolv
   assert.equal(normal.audit.openingRecheckedSeconds, 40.6);
   assert.equal(normal.audit.complete, true);
   for (const changed of [{ unresolvedAcousticSeconds: 0.5 }, { acousticCandidateSeconds: 91 },
-    { unresolvedAcousticSeconds: -1 }, { openingRecheckedSeconds: 91 }]) {
+    { unresolvedAcousticSeconds: -1 }, { openingRecheckedSeconds: 91 },
+    { deferredAcousticSeconds: 0.5 }]) {
     assert.equal(normalizeTranscriptionQuality({ ...quality, audit: { ...quality.audit, ...changed } }).audit.complete, false);
   }
+  const deferred = normalizeTranscriptionQuality({ ...quality, audit: { ...quality.audit, unresolvedAcousticSeconds: 1, deferredAcousticSeconds: 0.5 } });
+  assert.equal(deferred.audit.deferredAcousticSeconds, 0.5);
+  assert.equal(deferred.audit.complete, false);
 });

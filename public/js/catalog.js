@@ -2695,6 +2695,7 @@
     if (Number.isFinite(audit.acousticCandidateSeconds) && Number.isFinite(audit.unresolvedAcousticSeconds)) {
       lines.push(`별도 음향 후보 ${time(audit.acousticCandidateSeconds)} · 대사와 맞지 않는 음향 ${time(audit.unresolvedAcousticSeconds)} · 음악·효과음이 포함될 수 있습니다.`);
     }
+    if (audit.deferredAcousticSeconds > 0) lines.push(`장편 음향 후보 중 ${time(audit.deferredAcousticSeconds)}는 1차 인식만 마쳤으며 음향 재인식이 보류됐습니다.`);
     if (quality.parallelMemoryFallback) lines.push('GPU 메모리가 부족해 남은 음성 구간은 하나씩 처리했습니다.');
     if (quality.profile === 'accurate' && quality.recognitionRevision !== 4) lines.push('이전 인식 방식으로 저장한 결과입니다. 음향 누락 재검수를 적용하려면 원문부터 다시 분석하세요.');
     if (quality.processingComplete === true) lines.push('전체 음성 파일 처리는 끝났습니다. 아래 내용은 별도의 누락·신뢰도 검수 결과입니다.');
