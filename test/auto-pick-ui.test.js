@@ -153,6 +153,60 @@ test('revealing a winner records the pick and queues analysis without replaying 
   assert.deepEqual(events, [['history', picked().path], ['analysis', picked().path]]);
 });
 
+test('catalog folders filter rows and bulk trash confirms only checked completed results', async () => {
+  const done = { ...picked('완료 영상.mp4'), id: 'c'.repeat(32), status: 'completed', summary: '보관된 내용', frames: [] };
+  const pending = { ...picked('부분 영상.mp4'), id: 'd'.repeat(32), status: 'partial', summary: '부분 내용', frames: [] };
+  const folder = { id: 'a'.repeat(32), name: '다시 보기' };
+  const trashId = 'b'.repeat(32);
+  let results = [done, pending], trashed = false, revision = 0;
+  const snapshot = () => ({ revision, folders: [folder], hiddenIds: trashed ? [done.id] : [],
+    hiddenPaths: trashed ? [done.path] : [], trashCount: Number(trashed) });
+  const ui = await boot({ records: results });
+  ui.sandbox.videoCatalog.onScan([done, pending]);
+  const originalFetch = ui.sandbox.fetch;
+  const mutations = [];
+  ui.sandbox.fetch = async (url, options) => {
+    const payload = result => ({ ok: true, json: async () => plain(result) });
+    if (url === '/api/analysis/results?view=summary') return payload({ results, organization: snapshot() });
+    if (url.startsWith('/api/analysis/library/trash?')) return payload({ page: 0, limit: 30, total: Number(trashed),
+      entries: trashed ? [{ id: trashId, deletedAt: '2026-01-01T00:00:00.000Z', resultCount: 1, name: done.name }] : [] });
+    if (!url.startsWith('/api/analysis/library/')) return originalFetch(url, options);
+    mutations.push({ url, method: options.method, body: JSON.parse(options.body) });
+    revision++;
+    if (url.endsWith('/folder-membership')) done.folderId = folder.id;
+    if (url.endsWith('/trash')) { trashed = true; results = [pending]; }
+    if (url.endsWith('/restore')) { trashed = false; results = [done, pending]; }
+    return payload({ organization: snapshot() });
+  };
+  const el = id => ui.elements.get(id);
+  const names = () => el('catalogRows').childNodes.filter(row => row.childNodes.length === 7)
+    .map(row => row.childNodes[1].childNodes[0].textContent);
+  const selectAll = async () => { el('catalogSelectAll').checked = true; await el('catalogSelectAll').dispatch('change'); };
+  await el('catalogRefresh').dispatch('click');
+  await selectAll();
+  assert.match(el('catalogTrashSelected').textContent, /\(1\)/);
+  await el('catalogTrashSelected').dispatch('click');
+  assert(el('catalogManageDialog').open);
+  assert.equal(mutations.length, 0);
+  await el('catalogManageForm').dispatch('submit');
+  assert.deepEqual(mutations[0].body, { ids: [done.id] });
+  assert.deepEqual(names(), [pending.name], 'a previously scanned item does not reappear as an unanalysed row');
+  await el('catalogTrashOpen').dispatch('click');
+  await el('catalogTrashItems').childNodes[0].childNodes[1].dispatch('click');
+  assert.equal(mutations[1].url, '/api/analysis/library/trash/' + trashId + '/restore');
+  assert(names().includes(done.name));
+  await el('catalogClearSelection').dispatch('click');
+  const row = el('catalogRows').childNodes.find(item => item.childNodes[1]?.childNodes[0]?.textContent === done.name);
+  const checkbox = row.childNodes[0].childNodes[0];
+  checkbox.checked = true;
+  await checkbox.dispatch('change');
+  el('catalogFolderDestination').value = folder.id;
+  await el('catalogFolderMove').dispatch('click');
+  assert.deepEqual(mutations[2].body, { ids: [done.id], folderId: folder.id });
+  await el('catalogFolderTabs').childNodes.find(button => button.dataset.libraryFolder === folder.id).dispatch('click');
+  assert.deepEqual(names(), [done.name]);
+});
+
 test('catalog playback opens the exact local file and refreshes play history without changing selection or queuing analysis', async () => {
   const pending = picked('새 영상 & 봄.mp4');
   const completed = { ...picked('분석 완료.mp4'), id: 'play-completed', status: 'completed', summary: '예시 요약', frames: [] };

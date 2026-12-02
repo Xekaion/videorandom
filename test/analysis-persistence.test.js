@@ -47,8 +47,8 @@ async function fixture(t) {
   });
   const filePath = path.join(dataDir, '두 시간 영상.mp4');
   await fs.writeFile(filePath, 'media decoder is replaced only in this persistence integration test');
-  async function client(engine) {
-    const mounted = await mount(createAnalysisService({ dataDir, engine }));
+  async function client(engine, options) {
+    const mounted = await mount(createAnalysisService({ dataDir, engine, ...options }));
     clients.push(mounted);
     return mounted;
   }
@@ -132,6 +132,71 @@ test('local completed text, full transcript and ten JPEGs reopen and export with
   const config = await (await reopened.request('/config')).json();
   assert.deepEqual(config.storage, { directory: f.dataDir, resultsDirectory: path.join(f.dataDir, 'results'), framesDirectory: path.join(f.dataDir, 'frames'), savedCount: 1 });
   await assertOfflineResult(reopened, record);
+});
+
+test('folders and bulk trash persist across restart and preserve the original media, subtitles and prior attempts', async t => {
+  const f = await fixture(t);
+  const diskSpace = { assert: async () => ({ ok: true }), check: async () => ({ ok: true, known: false }) };
+  const first = await f.client(engine(extracted), { diskSpace });
+  first.service.registerFiles([{ path: f.filePath }]);
+  const canonical = (await finished(first, (await start(first, f.filePath)).id)).results[0];
+  const otherFolder = path.join(f.dataDir, 'another');
+  await fs.mkdir(otherFolder);
+  const otherPath = path.join(otherFolder, path.basename(f.filePath));
+  await fs.writeFile(otherPath, 'a different local media file');
+  first.service.registerFiles([{ path: otherPath }]);
+  const other = (await finished(first, (await start(first, otherPath)).id)).results[0];
+  const older = (await finished(first, (await start(first, f.filePath)).id)).results[0];
+  const subtitle = path.join(f.dataDir, '두 시간 영상.ko.srt');
+  await fs.writeFile(subtitle, 'an existing local sidecar');
+
+  const body = async (client, endpoint, data, method, expected = 200) => {
+    const response = await client.request(endpoint, data, method);
+    assert.equal(response.status, expected, await response.clone().text());
+    return response.json();
+  };
+  const created = await body(first, '/library/folders', { name: '  다시 볼 영상  ' });
+  assert.equal(created.folder.name, '다시 볼 영상');
+  const id = created.folder.id;
+  await body(first, '/library/folders', { name: '다시 볼 영상' }, 'POST', 409);
+  await body(first, '/library/folder-membership', { ids: [canonical.id, other.id], folderId: id }, 'PUT');
+  await body(first, '/library/folders/' + id, { name: '정리 완료' }, 'PUT');
+  const moved = await body(first, '/results?view=summary');
+  assert.equal(moved.results.length, 3);
+  assert(moved.results.every(record => record.folderId === id), 'same-path versions share a folder assignment');
+  assert.deepEqual(moved.organization.folders, [{ id, name: '정리 완료' }]);
+
+  await body(first, '/library/trash', { ids: [canonical.id, 'a'.repeat(32)] }, 'POST', 409);
+  assert.equal((await body(first, '/results')).results.length, 3, 'a stale selection cannot partly trash other results');
+  const removed = await body(first, '/library/trash', { ids: [canonical.id] });
+  assert.deepEqual(new Set(removed.removedIds), new Set([canonical.id, older.id]));
+  assert.equal((await first.request('/results/' + canonical.id)).status, 404);
+  assert.equal((await first.request('/frames/' + canonical.id + '/' + canonical.frames[0].filename)).status, 404);
+  assert.equal((await first.request('/export', { ids: [canonical.id] })).status, 400);
+  assert.equal(await fs.readFile(subtitle, 'utf8'), 'an existing local sidecar');
+  assert((await fs.stat(f.filePath)).isFile());
+  await first.close();
+
+  const reopened = await f.client(engine(extracted), { diskSpace });
+  const list = await body(reopened, '/results');
+  assert.deepEqual(list.results.map(record => record.id), [other.id], 'a different video with the same name is untouched');
+  const trash = await body(reopened, '/library/trash?page=5');
+  assert.equal(trash.page, 0);
+  assert.equal(trash.entries.length, 1);
+  assert.equal(trash.entries[0].resultCount, 2);
+  await body(reopened, '/library/trash/' + trash.entries[0].id + '/restore', {});
+  assert.equal((await body(reopened, '/results/' + canonical.id)).folderId, id);
+  assert.equal((await reopened.request('/frames/' + canonical.id + '/' + canonical.frames[0].filename)).status, 200);
+  await body(reopened, '/library/folders/' + id, undefined, 'DELETE');
+  const unfiled = await body(reopened, '/results');
+  assert.equal(unfiled.results.length, 3);
+  assert(unfiled.results.every(record => !record.folderId));
+  assert.equal(unfiled.organization.trashCount, 0);
+  const bulk = await body(reopened, '/library/trash', { ids: [canonical.id, other.id] });
+  assert.equal(bulk.moved, 2);
+  assert.equal(bulk.removedIds.length, 3);
+  assert.deepEqual((await body(reopened, '/results')).results, []);
+  assert.equal((await body(reopened, '/library/trash')).total, 2);
 });
 
 test('LAN analysis saves on client and survives host shutdown and client restart with offline XLSX', async t => {

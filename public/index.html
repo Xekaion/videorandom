@@ -534,6 +534,25 @@
       </details>
 
       <div class="catalog-library" id="catalogLibrary">
+      <section class="catalog-folders" id="catalogLibraryManagement" aria-label="분석 결과 폴더">
+        <div class="catalog-folder-heading">
+          <h3>분석 결과 폴더</h3>
+          <div class="catalog-folder-controls">
+            <button id="catalogFolderNew" class="btn btn-secondary" type="button" disabled>＋ 새 폴더</button>
+            <button id="catalogFolderRename" class="btn btn-secondary hidden" type="button">이름 바꾸기</button>
+            <button id="catalogFolderRemove" class="btn btn-secondary hidden" type="button">폴더 삭제</button>
+            <button id="catalogTrashOpen" class="btn btn-secondary" type="button" disabled>휴지통</button>
+          </div>
+        </div>
+        <nav id="catalogFolderTabs" class="catalog-folder-tabs" aria-label="폴더로 보기"></nav>
+        <div class="catalog-folder-controls catalog-folder-selection">
+          <label for="catalogFolderDestination">선택 결과를 이동할 폴더</label>
+          <select id="catalogFolderDestination" disabled><option value="">미분류</option></select>
+          <button id="catalogFolderMove" class="btn btn-secondary" type="button" disabled>폴더로 이동</button>
+          <button id="catalogTrashSelected" class="btn catalog-trash-action" type="button" disabled>선택한 완료 결과 삭제</button>
+        </div>
+        <p id="catalogLibraryError" class="catalog-error hidden" role="status"></p>
+      </section>
       <div class="catalog-toolbar">
         <div class="catalog-search-wrap">
           <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
@@ -542,6 +561,7 @@
         <select id="catalogStatusFilter" aria-label="분석 상태 필터">
           <option value="all">모든 영상</option>
           <option value="analyzed">분석 결과 있음</option>
+          <option value="completed">분석 완료</option>
           <option value="subtitle-incomplete">한국어 자막 미완료</option>
           <option value="pending">미분석</option>
           <option value="failed">분석 실패</option>
@@ -599,6 +619,36 @@
 
   </div>
 
+  <dialog class="catalog-detail-dialog catalog-management-dialog" id="catalogManageDialog" aria-labelledby="catalogManageTitle">
+    <form id="catalogManageForm" class="catalog-management-form">
+      <h2 id="catalogManageTitle"></h2>
+      <p id="catalogManageText" class="catalog-section-note"></p>
+      <label id="catalogManageNameField" class="catalog-field hidden">
+        <span>폴더 이름</span>
+        <input id="catalogManageName" type="text" maxlength="60" autocomplete="off">
+      </label>
+      <p id="catalogManageError" class="catalog-error hidden" role="status"></p>
+      <div class="catalog-folder-controls">
+        <button id="catalogManageCancel" class="btn btn-secondary" type="button">취소</button>
+        <button id="catalogManageConfirm" class="btn btn-primary" type="submit">저장</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="catalog-detail-dialog catalog-management-dialog" id="catalogTrashDialog" aria-labelledby="catalogTrashTitle">
+    <section class="catalog-management-form">
+      <div class="catalog-folder-heading">
+        <h2 id="catalogTrashTitle">분석 결과 휴지통</h2>
+        <button id="catalogTrashClose" class="btn btn-secondary" type="button">닫기</button>
+      </div>
+      <p id="catalogTrashStatus" class="catalog-section-note" role="status"></p>
+      <ul id="catalogTrashItems" class="catalog-trash-items"></ul>
+      <div class="catalog-folder-controls" id="catalogTrashPagination">
+        <button id="catalogTrashPrev" class="btn btn-secondary" type="button" disabled>이전</button>
+        <span id="catalogTrashPage"></span>
+        <button id="catalogTrashNext" class="btn btn-secondary" type="button" disabled>다음</button>
+      </div>
+    </section>
+  </dialog>
   <dialog class="catalog-detail-dialog" id="catalogDetail" aria-labelledby="catalogDetailTitle">
     <div class="catalog-dialog-header"><div><p class="catalog-eyebrow">VIDEO DETAILS</p><h2 id="catalogDetailTitle">영상 상세</h2></div><button id="catalogDetailClose" class="btn btn-secondary" type="button" aria-label="영상 상세 닫기">닫기 <span aria-hidden="true">×</span></button></div>
     <div class="catalog-detail-body">

@@ -9,6 +9,8 @@
   const taskLabel = job => job?.operation === 'translation-only' ? '자막 번역' : job?.source === 'repair' ? '복구' : '분석';
   const verifiedPartialSources = new WeakMap();
   const lineageRecords = new WeakSet();
+  const library = { revision: -1, filter: 'all', folders: [], hiddenIds: new Set(), hiddenPaths: new Set(),
+    folderByPath: new Map(), trashCount: 0, trashPage: 0, trashRequest: 0, navKey: '', busy: false, action: null };
   const state = {
     scanned: [], records: new Map(), recordLineage: new Map(), selected: new Set(), filtered: [], page: 0, detailLoading: false, transcriptLimit: 200,
     config: null, job: null, jobReceivedAt: 0, jobConnectionError: '', pollTimer: null, starting: false, exporting: false, interruptedJobs: [], jobRecoveryError: '',
@@ -925,7 +927,7 @@
     state.autoResultsLoading = true;
     let loaded = false;
     try {
-      mergeRecords((await request('/api/analysis/results?view=summary')).results);
+      applySavedResults(await request('/api/analysis/results?view=summary'));
       state.autoSavedCount = savedCount;
       loaded = true;
       render();
@@ -1082,6 +1084,11 @@
   }
 
   function mergeRecords(records) {
+    if (Array.isArray(records)) records = records.filter(record => !library.hiddenIds.has(record?.id)).map(record => {
+      const key = pathKey(record?.path);
+      return library.folderByPath.has(key) && (record?.folderId || '') !== library.folderByPath.get(key)
+        ? { ...record, folderId: library.folderByPath.get(key) } : record;
+    });
     if (!Array.isArray(records)) return;
     const related = new Map();
     const sourceCount = record => record?.transcript?.length ?? record?.transcriptCount ?? 0;
@@ -1280,6 +1287,7 @@
 
   function allFiles() {
     const files = new Map(state.scanned.map(file => [pathKey(file.path), file]));
+    for (const key of library.hiddenPaths) if (!state.records.has(key)) files.delete(key);
     if ($('catalogShowSaved').checked) {
       state.records.forEach((record, key) => {
         if (!files.has(key)) files.set(key, record);
@@ -1293,12 +1301,199 @@
     const status = $('catalogStatusFilter').value;
     return allFiles().filter(file => {
       const record = recordFor(file);
+      if (library.filter !== 'all' && (!record || (record.folderId || 'unfiled') !== library.filter)) return false;
       if (status === 'analyzed' && !hasResult(record)) return false;
+      if (status === 'completed' && record?.status !== 'completed') return false;
       if (status === 'pending' && record) return false;
       if (status === 'failed' && record?.status !== 'failed') return false;
       if (status === 'subtitle-incomplete' && !translationNeedsRecovery(record)) return false;
       return !query || [file.name, file.path, record?.summary, record?.plot, record?.dialogueSummary, ...labels(record)].join(' ').toLowerCase().includes(query);
     });
+  }
+
+  function applyLibrary(snapshot) {
+    if (!snapshot || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < library.revision
+      || !Array.isArray(snapshot.folders) || !Array.isArray(snapshot.hiddenIds) || !Array.isArray(snapshot.hiddenPaths)) return false;
+    library.revision = snapshot.revision;
+    library.folders = [...snapshot.folders].sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+    library.trashCount = snapshot.trashCount;
+    library.error = snapshot.error || '';
+    library.hiddenIds = new Set(snapshot.hiddenIds);
+    library.hiddenPaths = new Set(snapshot.hiddenPaths.map(pathKey));
+    if (!['all', 'unfiled'].includes(library.filter) && !library.folders.some(folder => folder.id === library.filter)) library.filter = 'all';
+    for (const [key, record] of state.records) if (library.hiddenIds.has(record.id)) {
+      state.records.delete(key);
+      state.selected.delete(key);
+    }
+    for (const id of library.hiddenIds) state.recordLineage.delete(id);
+    if (library.hiddenIds.has(state.detailId) && $('catalogDetail').open) $('catalogDetail').close();
+    return true;
+  }
+
+  function applySavedResults(data, replace = false) {
+    const revision = library.revision;
+    if (data.organization && !applyLibrary(data.organization)) return false;
+    const results = Array.isArray(data.results) ? data.results : [];
+    if (replace || revision >= 0 && library.revision > revision) {
+      const ids = new Set(results.map(record => record.id));
+      for (const [key, record] of state.records) if (!ids.has(record.id)) state.records.delete(key);
+    }
+    if (data.organization) {
+      library.folderByPath = new Map(results.map(record => [pathKey(record.path), record.folderId || '']));
+      for (const [key, record] of state.records) if (library.folderByPath.has(key)) record.folderId = library.folderByPath.get(key);
+    }
+    mergeRecords(results);
+    return true;
+  }
+
+  function selectedLibraryResults(completedOnly = false) {
+    return state.filtered.filter(file => state.selected.has(pathKey(file.path))).map(recordFor)
+      .filter(record => record && (!completedOnly || record.status === 'completed'));
+  }
+
+  function renderLibraryControls() {
+    const tabs = $('catalogFolderTabs');
+    if (!tabs) return;
+    const enabled = library.revision >= 0 && !library.error;
+    const current = library.folders.find(folder => folder.id === library.filter);
+    const navKey = JSON.stringify([library.folders, library.filter]);
+    if (library.navKey !== navKey) {
+      library.navKey = navKey;
+      const activeTab = document.activeElement?.dataset?.libraryFolder;
+      const buttons = [{ id: 'all', name: '전체' }, { id: 'unfiled', name: '미분류' }, ...library.folders].map(folder => {
+        const button = make('button', 'btn btn-secondary', folder.name);
+        button.type = 'button';
+        button.dataset.libraryFolder = folder.id;
+        button.setAttribute('aria-pressed', String(folder.id === library.filter));
+        button.addEventListener('click', () => {
+          if (library.filter === folder.id) return;
+          library.filter = folder.id;
+          if (folder.id !== 'all') $('catalogShowSaved').checked = true;
+          state.selected.clear();
+          state.page = 0;
+          render();
+        });
+        return button;
+      });
+      tabs.replaceChildren(...buttons);
+      if (activeTab) buttons.find(button => button.dataset.libraryFolder === activeTab)?.focus();
+      const destination = $('catalogFolderDestination');
+      const previous = destination.value;
+      destination.replaceChildren(...[{ id: '', name: '미분류' }, ...library.folders].map(folder => {
+        const option = make('option', '', folder.name);
+        option.value = folder.id;
+        return option;
+      }));
+      destination.value = library.folders.some(folder => folder.id === previous) ? previous : '';
+    }
+    const locked = !enabled || library.busy;
+    $('catalogFolderNew').disabled = locked;
+    $('catalogTrashOpen').disabled = locked;
+    $('catalogTrashOpen').textContent = library.trashCount ? `휴지통 (${library.trashCount})` : '휴지통';
+    for (const id of ['catalogFolderRename', 'catalogFolderRemove']) {
+      $(id).classList.toggle('hidden', !current);
+      $(id).disabled = locked || !current;
+    }
+    const moveCount = selectedLibraryResults().length;
+    const trashCount = selectedLibraryResults(true).length;
+    $('catalogFolderDestination').disabled = locked || !moveCount;
+    $('catalogFolderMove').disabled = locked || !moveCount;
+    $('catalogFolderMove').textContent = moveCount ? `폴더로 이동 (${moveCount})` : '폴더로 이동';
+    $('catalogTrashSelected').disabled = locked || !trashCount;
+    $('catalogTrashSelected').textContent = trashCount ? `선택한 완료 결과 삭제 (${trashCount})` : '선택한 완료 결과 삭제';
+    $('catalogLibraryError').textContent = library.error || '';
+    $('catalogLibraryError').classList.toggle('hidden', !library.error);
+  }
+
+  async function changeLibrary(endpoint, options, message, target = 'catalogNotice') {
+    if (library.busy) return false;
+    library.busy = true;
+    renderLibraryControls();
+    $('catalogManageConfirm').disabled = true;
+    $('catalogManageError').classList.add('hidden');
+    let applied = false;
+    const setMessage = (value, error) => {
+      if (target === 'catalogNotice') notice(value, error);
+      else {
+        $(target).textContent = value;
+        $(target).classList.toggle('hidden', !value);
+      }
+    };
+    try {
+      const result = await request('/api/analysis/library' + endpoint, options);
+      applyLibrary(result.organization);
+      applied = result;
+      const saved = await request('/api/analysis/results?view=summary');
+      if (applySavedResults(saved, true)) state.autoSavedCount = saved.results.length;
+      notice(message);
+    } catch (error) {
+      setMessage(applied ? `변경을 저장했습니다. 목록을 새로 고쳐 주세요. ${error.message}` : error.message, true);
+    } finally {
+      library.busy = false;
+      $('catalogManageConfirm').disabled = false;
+      render();
+    }
+    return applied;
+  }
+
+  function openLibraryAction(kind, trigger) {
+    if (library.busy || library.revision < 0 || library.error) return;
+    const folder = library.folders.find(item => item.id === library.filter);
+    const ids = kind === 'trash' ? selectedLibraryResults(true).map(record => record.id) : [];
+    if (kind === 'trash' ? !ids.length : kind !== 'create' && !folder) return;
+    const hasName = kind === 'create' || kind === 'rename';
+    const title = { create: '새 폴더', rename: '폴더 이름 바꾸기', remove: '폴더 삭제', trash: '분석 결과 삭제' };
+    library.action = { kind, folder, ids, trigger };
+    $('catalogManageTitle').textContent = title[kind];
+    $('catalogManageText').textContent = kind === 'trash'
+      ? `선택한 영상 ${ids.length}개의 분석 결과를 이전 분석본과 함께 휴지통으로 옮깁니다. 원본 영상과 영상 폴더에 저장된 자막은 그대로 유지됩니다.`
+      : kind === 'remove' ? `‘${folder.name}’ 폴더를 삭제합니다. 폴더에 있던 분석 결과는 미분류로 이동합니다.` : '';
+    $('catalogManageNameField').classList.toggle('hidden', !hasName);
+    $('catalogManageName').disabled = !hasName;
+    $('catalogManageName').required = hasName;
+    $('catalogManageName').value = kind === 'rename' ? folder.name : '';
+    $('catalogManageError').classList.add('hidden');
+    $('catalogManageConfirm').textContent = kind === 'trash' ? '휴지통으로 이동' : kind === 'remove' ? '폴더 삭제' : '저장';
+    $('catalogManageDialog').showModal();
+    (hasName ? $('catalogManageName') : $('catalogManageCancel')).focus();
+  }
+
+  async function showTrash(page) {
+    const revision = ++library.trashRequest;
+    const list = $('catalogTrashItems');
+    $('catalogTrashStatus').textContent = '휴지통을 불러오는 중…';
+    $('catalogTrashStatus').classList.remove('catalog-error');
+    try {
+      const data = await request(`/api/analysis/library/trash?page=${page}`);
+      if (revision !== library.trashRequest) return;
+      const rows = data.entries.map(entry => {
+        const item = make('li');
+        const name = make('span', '', entry.name);
+        name.append(make('small', '', `${new Date(entry.deletedAt).toLocaleString()} · 결과 ${entry.resultCount}개`));
+        const restore = make('button', 'btn btn-secondary', '복원');
+        restore.type = 'button';
+        restore.setAttribute('aria-label', `${entry.name} 분석 결과 복원`);
+        restore.addEventListener('click', async () => {
+          restore.disabled = true;
+          const restored = await changeLibrary(`/trash/${encodeURIComponent(entry.id)}/restore`, jsonOptions('POST', {}),
+            '선택한 분석 결과를 복원했습니다.', 'catalogTrashStatus');
+          if (restored && $('catalogTrashDialog').open) await showTrash(library.trashPage);
+          else restore.disabled = false;
+        });
+        item.append(name, restore);
+        return item;
+      });
+      library.trashPage = data.page;
+      list.replaceChildren(...rows);
+      $('catalogTrashStatus').textContent = data.total ? `영상 ${data.total}개의 결과가 보관되어 있습니다.` : '휴지통이 비어 있습니다.';
+      $('catalogTrashPrev').disabled = data.page === 0;
+      $('catalogTrashNext').disabled = (data.page + 1) * data.limit >= data.total;
+      $('catalogTrashPage').textContent = data.total ? `${data.page + 1} / ${Math.ceil(data.total / data.limit)}` : '';
+    } catch (error) {
+      if (revision !== library.trashRequest) return;
+      $('catalogTrashStatus').classList.add('catalog-error');
+      $('catalogTrashStatus').textContent = error.message;
+    }
   }
 
   function exportRecords() {
@@ -1441,6 +1636,7 @@
   }
 
   function updateSelectionUI() {
+    renderLibraryControls();
     const selectedVisible = state.filtered.filter(file => state.selected.has(pathKey(file.path))).length;
     const selectAll = $('catalogSelectAll');
     selectAll.checked = state.filtered.length > 0 && selectedVisible === state.filtered.length;
@@ -1537,6 +1733,8 @@
       const path = make('span', 'catalog-file-path', file.path);
       path.title = file.path;
       nameCell.append(name, path);
+      const folder = library.folders.find(folder => folder.id === record?.folderId);
+      if (folder && library.filter === 'all') nameCell.append(make('span', 'catalog-folder-label', folder.name));
       if (record?.duration != null) nameCell.append(make('span', 'catalog-file-duration', time(record.duration)));
       const actions = make('div', 'catalog-file-actions');
       const play = make('button', 'btn-mini play catalog-play-button', '▶ 재생');
@@ -1957,9 +2155,7 @@
       $('catalogToolStatus').textContent = '분석 설정을 확인하지 못했습니다. 결과 불러오기로 재시도하세요.';
     }
     if (results[1].status === 'fulfilled') {
-      const savedIds = new Set((results[1].value.results || []).map(record => record.id));
-      for (const [key, record] of state.records) if (!savedIds.has(record.id)) state.records.delete(key);
-      mergeRecords(results[1].value.results);
+      applySavedResults(results[1].value, true);
       state.resultsReady = true;
       state.autoSavedCount = Number.isInteger(state.autoPick?.savedCount) ? state.autoPick.savedCount : (results[1].value.results || []).length;
       // Config and results are read independently. Catch a completion that
@@ -2932,6 +3128,48 @@
       render();
     });
     $('catalogClearSelection').addEventListener('click', () => { state.selected.clear(); render(); });
+    $('catalogFolderNew')?.addEventListener('click', () => openLibraryAction('create', $('catalogFolderNew')));
+    $('catalogFolderRename')?.addEventListener('click', () => openLibraryAction('rename', $('catalogFolderRename')));
+    $('catalogFolderRemove')?.addEventListener('click', () => openLibraryAction('remove', $('catalogFolderRemove')));
+    $('catalogTrashSelected')?.addEventListener('click', () => openLibraryAction('trash', $('catalogTrashSelected')));
+    $('catalogFolderMove')?.addEventListener('click', async () => {
+      const ids = selectedLibraryResults().map(record => record.id);
+      if (!ids.length) return;
+      const folderId = $('catalogFolderDestination').value || null;
+      const moved = await changeLibrary('/folder-membership', jsonOptions('PUT', { ids, folderId }), `결과 ${ids.length}개를 이동했습니다.`);
+      if (moved) { state.selected.clear(); render(); }
+    });
+    $('catalogManageCancel')?.addEventListener('click', () => $('catalogManageDialog').close());
+    $('catalogManageDialog')?.addEventListener('close', () => {
+      const trigger = library.action?.trigger;
+      library.action = null;
+      (trigger && !trigger.disabled && !trigger.classList.contains('hidden') ? trigger : $('catalogFolderNew')).focus();
+    });
+    $('catalogManageForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const action = library.action;
+      if (!action) return;
+      const name = $('catalogManageName').value.trim();
+      const endpoint = action.folder ? `/folders/${encodeURIComponent(action.folder.id)}` : '/folders';
+      const [url, options, message] = {
+        create: ['/folders', jsonOptions('POST', { name }), '폴더를 만들었습니다.'],
+        rename: [endpoint, jsonOptions('PUT', { name }), '폴더 이름을 바꿨습니다.'],
+        remove: [endpoint, { method: 'DELETE' }, '폴더를 삭제하고 안의 결과를 미분류로 옮겼습니다.'],
+        trash: ['/trash', jsonOptions('POST', { ids: action.ids }), `영상 ${action.ids.length}개의 분석 결과를 휴지통으로 옮겼습니다.`]
+      }[action.kind];
+      const result = await changeLibrary(url, options, message, 'catalogManageError');
+      if (!result) return;
+      if (action.kind === 'create' && result.folder) $('catalogFolderDestination').value = result.folder.id;
+      if ($('catalogManageDialog').open) $('catalogManageDialog').close();
+    });
+    $('catalogTrashOpen')?.addEventListener('click', async () => {
+      $('catalogTrashDialog').showModal();
+      await showTrash(0);
+    });
+    $('catalogTrashClose')?.addEventListener('click', () => $('catalogTrashDialog').close());
+    $('catalogTrashDialog')?.addEventListener('close', () => { library.trashRequest++; $('catalogTrashOpen').focus(); });
+    $('catalogTrashPrev')?.addEventListener('click', () => showTrash(library.trashPage - 1));
+    $('catalogTrashNext')?.addEventListener('click', () => showTrash(library.trashPage + 1));
     $('catalogPrevPage').addEventListener('click', () => { state.page--; render(); });
     $('catalogNextPage').addEventListener('click', () => { state.page++; render(); });
     $('catalogRefresh').addEventListener('click', refresh);
