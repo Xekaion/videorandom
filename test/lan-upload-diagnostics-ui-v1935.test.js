@@ -12,7 +12,7 @@ vm.runInNewContext(fixtureSource.slice(0, fixtureSource.indexOf('\ntest(')) + '\
 }, { filename: fixtureFile });
 const { boot, event, result, textOf } = fixtureModule.exports;
 const PRIVATE = 'PRIVATE_MULTIPART_BODY_PATH_FILENAME_OR_MESSAGE';
-const UPLOAD_ID = 'a'.repeat(32), MAX_UPLOAD = 359 * 1024 * 1024;
+const UPLOAD_ID = 'a'.repeat(32), LARGE_UPLOAD = 2 * 1024 ** 3;
 
 async function render(fields, id = 'upload') {
   const ui = await boot({ response: result([event(id, { stage: 'upload', operation: 'analysis', ...fields })]) });
@@ -35,10 +35,10 @@ test('receiving upload diagnostics show only the recorded state, declared bytes,
 
 test('accepted means a server job was accepted and never turns the analysis status into completed', async () => {
   const { text, row } = await render({ code: 'LAN_UPLOAD_ACCEPTED', uploadState: 'accepted', uploadRequestId: UPLOAD_ID,
-    uploadExpectedBytes: MAX_UPLOAD, uploadReceivedBytes: MAX_UPLOAD, uploadElapsedMs: 45000 });
+    uploadExpectedBytes: LARGE_UPLOAD, uploadReceivedBytes: LARGE_UPLOAD, uploadElapsedMs: 45000 });
   assert.match(text, /자료 전송 상태: 서버 작업 접수 확인 · 분석 완료와 별도/);
   assert.match(text, /서버가 분석 작업을 접수했습니다\. 분석 완료 여부는 작업 기록에서 확인하세요/);
-  assert.match(text, /서버 수신 376,438,784바이트 · 요청 크기 376,438,784바이트 · 전송 경과 45초/);
+  assert.match(text, /서버 수신 2,147,483,648바이트 · 요청 크기 2,147,483,648바이트 · 전송 경과 45초/);
   assert.match(textOf(row.childNodes[3]), /진행 중/);
   assert.doesNotMatch(textOf(row.childNodes[3]), /완료/);
 });
@@ -73,7 +73,7 @@ test('missing upload metadata on a legacy network failure does not fabricate an 
 
 test('forged enum, ID, count, timing and boolean fields are rejected instead of printed', async () => {
   const forged = [
-    { uploadRequestId: PRIVATE, uploadState: PRIVATE, uploadExpectedBytes: -1, uploadReceivedBytes: MAX_UPLOAD + 1,
+    { uploadRequestId: PRIVATE, uploadState: PRIVATE, uploadExpectedBytes: -1, uploadReceivedBytes: Number.MAX_SAFE_INTEGER + 1,
       uploadElapsedMs: -1, lanTransferPhase: PRIVATE, lanSubmissionState: PRIVATE, lanServerReady: 'true' },
     { uploadRequestId: 'A'.repeat(32), uploadState: '__proto__', uploadExpectedBytes: '1', uploadReceivedBytes: 1.5,
       uploadElapsedMs: 604800001, lanTransferPhase: 'constructor', lanSubmissionState: 'accepted', lanServerReady: 1 },
@@ -89,10 +89,10 @@ test('forged enum, ID, count, timing and boolean fields are rejected instead of 
     '요청 크기', '전송 경과', '서버 접수 여부 미확인', '서버 응답 확인', '서버 준비 상태 미확인']) assert(!text.includes(label), label);
 });
 
-test('zero and bounded maximum values remain valid technical observations', async () => {
-  const { text } = await render({ uploadState: 'receiving', uploadExpectedBytes: MAX_UPLOAD, uploadReceivedBytes: 0,
+test('zero received bytes and a large declared size remain valid technical observations', async () => {
+  const { text } = await render({ uploadState: 'receiving', uploadExpectedBytes: LARGE_UPLOAD, uploadReceivedBytes: 0,
     uploadElapsedMs: 604800000, lanServerReady: false });
-  assert.match(text, /서버 수신 0바이트 · 요청 크기 376,438,784바이트 · 전송 경과 604,800초/);
+  assert.match(text, /서버 수신 0바이트 · 요청 크기 2,147,483,648바이트 · 전송 경과 604,800초/);
   assert.match(text, /서버 준비 상태 미확인/);
   assert.doesNotMatch(text, /서버 작업 접수 확인|서버 접수 여부 미확인/);
 });

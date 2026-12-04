@@ -117,8 +117,9 @@ test('upload telemetry is bounded and contains only technical identifiers, count
   assert.deepEqual(safe, { uploadRequestId: 'a'.repeat(32), uploadState: 'interrupted', uploadExpectedBytes: 123456,
     uploadReceivedBytes: 12345, uploadElapsedMs: 12700, lanTransferPhase: 'upload', lanSubmissionState: 'unconfirmed', lanServerReady: true });
   for (const key of ['uploadExpectedBytes', 'uploadReceivedBytes']) {
-    assert.equal(sanitizeLanUploadDiagnostics({ [key]: 359 * 1024 * 1024 })[key], 359 * 1024 * 1024);
-    for (const value of [-1, 359 * 1024 * 1024 + 1, 1.5, '100', NaN, Infinity]) assert.equal(sanitizeLanUploadDiagnostics({ [key]: value })[key], undefined);
+    const largeUpload = 2 * 1024 ** 3;
+    assert.equal(sanitizeLanUploadDiagnostics({ [key]: largeUpload })[key], largeUpload);
+    for (const value of [-1, Number.MAX_SAFE_INTEGER + 1, 1.5, '100', NaN, Infinity]) assert.equal(sanitizeLanUploadDiagnostics({ [key]: value })[key], undefined);
   }
   assert.equal(sanitizeLanUploadDiagnostics({ uploadElapsedMs: 604800001 }).uploadElapsedMs, undefined);
   assert.deepEqual(sanitizeLanUploadDiagnostics({ uploadRequestId: 'PRIVATE_ID', uploadState: 'PRIVATE_STATE',

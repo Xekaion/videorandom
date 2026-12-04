@@ -7,8 +7,6 @@
   const element = id => document.getElementById(id);
   const safeText = (value, limit = 500) => typeof value === 'string' ? value.slice(0, limit) : '';
   const integer = value => Number.isSafeInteger(value) && value >= 0 && value <= 10000000;
-  // Match the LAN multipart limit: audio 250 MiB + 20 images × 5 MiB + metadata 8 MiB + framing 1 MiB.
-  const MAX_UPLOAD_BYTES = 359 * 1024 * 1024;
   const SOURCE_SECONDS_LABELS = { sourceDurationSeconds: '영상 길이', sourceAudioSeconds: '디코딩된 음성 길이',
     sourceProcessedSeconds: '처리한 음성 길이', sourceLastCueEndSeconds: '마지막 대사 종료 시각' };
   const UPLOAD_STATES = Object.assign(Object.create(null), { receiving: '서버 자료 수신 중', accepted: '서버 작업 접수 확인 · 분석 완료와 별도',
@@ -90,7 +88,7 @@
     if (typeof value.uploadRequestId === 'string' && /^[a-f0-9]{32}$/.test(value.uploadRequestId)) item.uploadRequestId = value.uploadRequestId;
     if (typeof value.uploadState === 'string' && Object.hasOwn(UPLOAD_STATES, value.uploadState)) item.uploadState = value.uploadState;
     for (const key of ['uploadExpectedBytes', 'uploadReceivedBytes']) {
-      if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= MAX_UPLOAD_BYTES) item[key] = value[key];
+      if (Number.isSafeInteger(value[key]) && value[key] >= 0) item[key] = value[key];
     }
     if (Number.isSafeInteger(value.uploadElapsedMs) && value.uploadElapsedMs >= 0 && value.uploadElapsedMs <= 604800000) item.uploadElapsedMs = value.uploadElapsedMs;
     if (value.lanTransferPhase === 'upload') item.lanTransferPhase = value.lanTransferPhase;

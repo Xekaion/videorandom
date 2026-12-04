@@ -28,10 +28,11 @@ function multipart(info, files = [{ field: 'frames', name: 'frame_001.jpg', type
   return { body, headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': String(body.length) } };
 }
 
-async function fixture(t, processPackage = async ({ record }) => ({ ...record, summary: '사람들이 인사한다.', labels: ['인사'], frames: record.frames.map(f => ({ ...f, caption: '인사 장면' })) })) {
+async function fixture(t, processPackage = async ({ record }) => ({ ...record, summary: '사람들이 인사한다.', labels: ['인사'], frames: record.frames.map(f => ({ ...f, caption: '인사 장면' })) }), diskSpace = {
+  assert: async () => ({ known: false, ok: true }), check: async () => ({ known: false, ok: true })
+}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'videorandom-lan-'));
-  const service = createLanAnalysis({ dataDir, processPackage,
-    diskSpace: { assert: async () => ({ known: false, ok: true }), check: async () => ({ known: false, ok: true }) } });
+  const service = createLanAnalysis({ dataDir, processPackage, diskSpace });
   assert.equal(service.status().running, false);
   const status = await service.start({ port: 0, host: '127.0.0.1' });
   const base = `http://127.0.0.1:${status.port}`;
@@ -133,7 +134,7 @@ test('relay starts only explicitly and requires private client plus bearer authe
   assert.ok(f.status.connectionCode.length >= 24);
   const status = await (await f.request('/v1/status')).json();
   assert.deepEqual(status, { ready: true, protocol: 1, appVersion: require('../package.json').version, active: 0, queued: 0,
-    storage: { known: false, availableBytes: null, requiredBytes: 32 * 1024 * 1024, reserveBytes: 512 * 1024 * 1024, ok: true }, capabilities: ['timed-subtitles-v1', 'subtitle-quality-v1', 'subtitle-quality-v2', 'subtitle-quality-v3', 'subtitle-translation-only-v1', 'managed-update-v1', 'diagnostics-v1', 'original-frame-fingerprints-v1', 'turbo-subtitles-v1', 'sparse-subtitles-v1', 'upload-receipts-v1', 'subtitle-saved-progress-v1'] });
+    storage: { known: false, availableBytes: null, requiredBytes: 32 * 1024 * 1024, reserveBytes: 512 * 1024 * 1024, ok: true }, capabilities: ['timed-subtitles-v1', 'subtitle-quality-v1', 'subtitle-quality-v2', 'subtitle-quality-v3', 'subtitle-translation-only-v1', 'managed-update-v1', 'diagnostics-v1', 'original-frame-fingerprints-v1', 'turbo-subtitles-v1', 'sparse-subtitles-v1', 'upload-receipts-v1', 'subtitle-saved-progress-v1', 'large-audio-upload-v1'] });
   assert.equal(JSON.stringify(status).includes(f.status.connectionCode), false);
   assert.equal((await httpFixtureResponse(f.base + '/v1/status')).status, 401);
   assert.equal((await f.request('/v1/status', { headers: { Authorization: 'Bearer ' + 'x'.repeat(32) } })).status, 401);
@@ -420,6 +421,53 @@ test('old subtitle hosts reject accurate requests before upload while fast reque
   await sendRemoteAnalysis(record, { ...options, subtitleQuality: 'accurate' });
   assert.equal(posts, 4);
   assert.equal(upload.includes('"subtitleQuality":"accurate"'), true, 'v3 includes quality options even when v1 and v2 are not separately advertised');
+
+  const audioPath = path.join(dataDir, 'large.flac');
+  const audio = await fs.open(audioPath, 'w');
+  try { await audio.truncate(250 * 1024 ** 2 + 1); } finally { await audio.close(); }
+  await assert.rejects(sendRemoteAnalysis(record, { ...options, audioPath, subtitleQuality: 'accurate' }),
+    { code: 'LAN_UPLOAD_SERVER_UPDATE_REQUIRED' });
+  assert.equal(posts, 4, 'large audio is never posted to a host that still imposes the old limit');
+});
+
+test('LAN streams lossless audio beyond the previous file and request limits and retains exact receipt bytes', async t => {
+  const audioBytes = 360 * 1024 ** 2;
+  const tail = Buffer.from('end-of-audio');
+  let processed = 0, receipt;
+  const f = await fixture(t, async ({ record, audioPath, subtitleQuality }) => {
+    processed++;
+    assert.equal(subtitleQuality, 'accurate');
+    assert.equal(path.basename(audioPath), 'audio.flac');
+    const input = await fs.open(audioPath, 'r');
+    try {
+      assert.equal((await input.stat()).size, audioBytes);
+      const start = Buffer.alloc(FLAC.length), end = Buffer.alloc(tail.length);
+      await input.read(start, 0, start.length, 0);
+      await input.read(end, 0, end.length, audioBytes - end.length);
+      assert.deepEqual(start, FLAC);
+      assert.deepEqual(end, tail);
+    } finally { await input.close(); }
+    return { ...record, status: 'completed', summary: '장편 음성 전송 확인' };
+  });
+  const id = '6'.repeat(32), frames = path.join(f.dataDir, 'frames', id), audioPath = path.join(f.dataDir, 'large.flac');
+  await fs.mkdir(frames, { recursive: true });
+  await fs.writeFile(path.join(frames, 'frame_001.jpg'), JPEG);
+  const output = await fs.open(audioPath, 'w');
+  try {
+    await output.write(FLAC, 0, FLAC.length, 0);
+    await output.write(tail, 0, tail.length, audioBytes - tail.length);
+  } finally { await output.close(); }
+  const result = await sendRemoteAnalysis({ id, path: 'C:/client/neutral.mp4', ...metadata({ duration: 14400, hasAudio: true }) }, {
+    remoteUrl: f.base, connectionCode: f.status.connectionCode, dataDir: f.dataDir, audioPath, subtitleQuality: 'accurate', subtitleLanguage: 'ko',
+    onRemoteJobAccepted: value => { receipt = value; }
+  });
+  assert.equal(result.summary, '장편 음성 전송 확인');
+  assert.equal(processed, 1);
+  assert(receipt.capabilities.includes('large-audio-upload-v1'));
+  const upload = await (await f.request('/v1/uploads/' + receipt.serverJobId)).json();
+  assert.equal(upload.phase, 'accepted');
+  assert(upload.expectedBytes > audioBytes);
+  assert.equal(upload.receivedBytes, upload.expectedBytes);
 });
 
 test('discarding invalid returned cues also clears the full-transcription proof', async t => {
@@ -765,16 +813,25 @@ test('cancelled client propagates abort to the active host processor', async t =
   assert.equal(receivedAbort, true);
 });
 
-test('oversized content length is rejected before writing an upload', async t => {
-  const f = await fixture(t);
+test('insufficient disk space rejects large declared uploads before writing audio', async t => {
+  const claimedBytes = 400 * 1024 ** 2;
+  const f = await fixture(t, undefined, { async assert({ requiredBytes, reserveBytes }) {
+    assert.equal(requiredBytes, claimedBytes);
+    assert.equal(reserveBytes, 512 * 1024 ** 2);
+    throw Object.assign(new Error('저장 공간 부족'), { code: 'STORAGE_SPACE_LOW', requiredBytes, reserveBytes });
+  } });
   const response = await new Promise((resolve, reject) => {
-    const request = http.request(f.base + '/v1/jobs', { method: 'POST', headers: { ...f.headers, 'Content-Length': String(400 * 1024 * 1024) } }, result => {
-      result.resume();
-      result.on('end', () => resolve(result.statusCode));
+    const request = http.request(f.base + '/v1/jobs', { method: 'POST', headers: { ...f.headers, 'Content-Length': String(claimedBytes) } }, result => {
+      const chunks = [];
+      result.on('data', chunk => chunks.push(chunk));
+      result.on('end', () => resolve({ status: result.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
     });
     request.on('error', reject);
     request.end();
   });
-  assert.equal(response, 413);
+  assert.equal(response.status, 507);
+  const error = JSON.parse(response.body);
+  assert.equal(error.code, 'STORAGE_SPACE_LOW');
+  assert.equal(error.requiredBytes, claimedBytes);
   assert.deepEqual(await fs.readdir(path.join(f.dataDir, 'remote', 'jobs')), []);
 });
