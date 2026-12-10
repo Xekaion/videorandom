@@ -1,7 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-const { startLocalServer, identifyRunningApp, startExistingAnalysisHost } = require('../lib/app-server');
+const { httpFixtureResponse } = require('./http-json-fixture');
+const { startLocalServer, identifyRunningApp, startExistingAnalysisHost, localStartupPorts, legacyUpdateBridge } = require('../lib/app-server');
 
 async function serve(handler) {
   const server = http.createServer(handler);
@@ -9,6 +10,28 @@ async function serve(handler) {
   return server;
 }
 function close(server) { return new Promise(resolve => server.close(resolve)); }
+
+test('new launches select 38417 and a managed update can keep the old health-check address temporarily', () => {
+  assert.deepEqual(localStartupPorts(undefined, false), { port: 38417, legacyPort: null });
+  assert.deepEqual(localStartupPorts('3000', true), { port: 38417, legacyPort: 3000 });
+  assert.deepEqual(localStartupPorts('3000', false), { port: 3000, legacyPort: null });
+  assert.deepEqual(localStartupPorts('34567', true), { port: 34567, legacyPort: null });
+});
+
+test('legacy update address can confirm activation and sends browser reloads to the new IPv4 address', async t => {
+  const forwarded = [];
+  const legacy = await serve(legacyUpdateBridge((req, res) => { forwarded.push([req.method, req.url]); res.end('update'); }, 38417));
+  t.after(() => close(legacy));
+  const origin = `http://127.0.0.1:${legacy.address().port}`;
+  const navigation = await httpFixtureResponse(origin + '/');
+  assert.equal(navigation.status, 302);
+  assert.equal(navigation.headers.get('location'), 'http://127.0.0.1:38417/');
+  assert.equal((await httpFixtureResponse(origin + '/api/app-info')).status, 200);
+  assert.equal((await httpFixtureResponse(origin + '/api/updates')).status, 200);
+  assert.equal((await httpFixtureResponse(origin + '/api/updates/complete', { method: 'POST', body: '{}' })).status, 200);
+  assert.equal((await httpFixtureResponse(origin + '/api/analysis/host/stop', { method: 'POST', body: '{}' })).status, 404);
+  assert.deepEqual(forwarded, [['GET', '/api/app-info'], ['GET', '/api/updates'], ['POST', '/api/updates/complete']]);
+});
 
 test('old occupied server opens the new app on another port without replacing it', async () => {
   const old = await serve((req, res) => { res.statusCode = 404; res.end('old app'); });

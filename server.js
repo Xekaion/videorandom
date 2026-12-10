@@ -7,7 +7,7 @@ const open = require('open');
 const { createAnalysisService, defaultDataDir } = require('./lib/analysis-service');
 const { createHistoryService } = require('./lib/history-service');
 const { recoverRecentVideos } = require('./lib/windows-recent');
-const { startLocalServer, startExistingAnalysisHost } = require('./lib/app-server');
+const { startLocalServer, startExistingAnalysisHost, localStartupPorts, legacyUpdateBridge } = require('./lib/app-server');
 const { asyncRoute, apiErrorHandler, requestObject, filePathInput, scanInput } = require('./lib/http-route-utils');
 const { acquireDataDirLease, dataStoreId, assertCompatibleInstances } = require('./lib/data-dir-lease');
 const { createAppUpdateService } = require('./lib/app-update');
@@ -18,7 +18,8 @@ const { createUpdateRequestGate } = require('./lib/update-request-gate');
 
 const app = express();
 const APP_VERSION = require('./package.json').version;
-const requestedPort = Number(process.env.PORT || 3000);
+const bootstrapToken = /^[a-f0-9]{32}$/.test(process.env.VIDEORANDOM_UPDATE_BOOTSTRAP || '') ? process.env.VIDEORANDOM_UPDATE_BOOTSTRAP : '';
+const { port: requestedPort, legacyPort } = localStartupPorts(process.env.PORT, Boolean(bootstrapToken));
 let PORT = requestedPort;
 let startupInfo = { requestedPort, port: PORT, portConflict: false };
 // A second launch may reuse an existing app. It must not submit that app's
@@ -31,8 +32,8 @@ let initialized = false;
 let dataLease = null;
 let updateController = null;
 let localServer = null;
+let legacyServer = null;
 let updateClosing = false;
-const bootstrapToken = /^[a-f0-9]{32}$/.test(process.env.VIDEORANDOM_UPDATE_BOOTSTRAP || '') ? process.env.VIDEORANDOM_UPDATE_BOOTSTRAP : '';
 let bootstrapping = Boolean(bootstrapToken);
 let bootstrapActivation = null;
 let bootstrapError = '';
@@ -52,7 +53,7 @@ app.use('/api', (req, res, next) => {
   if (origin) {
     try {
       const originUrl = new URL(origin);
-      const expectedPort = String(PORT);
+      const expectedPort = String(req.socket.localPort === legacyPort ? legacyPort : PORT);
       if (!['localhost', '127.0.0.1', '[::1]'].includes(originUrl.hostname) || originUrl.protocol !== 'http:' || (originUrl.port || '80') !== expectedPort) return res.status(403).json({ error: '이 프로그램의 화면에서 요청해 주세요.' });
     } catch (error) { return res.status(403).json({ error: '요청 출처가 올바르지 않습니다.' }); }
   }
@@ -440,6 +441,15 @@ app.post('/api/play', asyncRoute(async (req, res) => {
 
 app.use(apiErrorHandler);
 
+function closeLegacyServer() {
+  const previous = legacyServer;
+  legacyServer = null;
+  if (previous) {
+    previous.close();
+    previous.closeIdleConnections?.();
+  }
+}
+
 async function completeBootstrap() {
   if (!bootstrapping) return;
   if (bootstrapActivation) return bootstrapActivation;
@@ -450,6 +460,9 @@ async function completeBootstrap() {
     if (startHost) await analysisService.startHost();
     await analysisService.activateAutoAnalysis();
     bootstrapping = false;
+    // Old update helpers verify on the inherited port; a previously open
+    // browser also has time to reload and follow the canonical address.
+    if (legacyServer) setTimeout(closeLegacyServer, 60000).unref();
     updateController.start();
   })();
   try { await bootstrapActivation; }
@@ -483,6 +496,7 @@ async function configureUpdates() {
           hostPort: host.port || Number(process.env.VIDEORANDOM_HOST_PORT) || 3001 });
         await historyService.flush();
         await analysisService.finishUpdate();
+        closeLegacyServer();
         await new Promise((resolve, reject) => {
           localServer.close(error => error ? reject(error) : resolve());
           localServer.closeIdleConnections?.();
@@ -515,17 +529,23 @@ async function start() {
       historyService = createHistoryService({ dataDir });
       await Promise.all([analysisService.ready, historyService.ready]);
       await configureUpdates();
+      if (legacyPort) {
+        const bridge = await startLocalServer(legacyUpdateBridge(app, PORT), { port: legacyPort, fallbackPorts: [] });
+        legacyServer = bridge.server;
+        legacyServer.on('error', error => console.error('이전 주소 업데이트 확인 오류:', error.message));
+      }
       initialized = true;
       if (!bootstrapping) await analysisService.activateAutoAnalysis();
     } catch (error) {
       initialized = false;
+      closeLegacyServer();
       if (analysisService) await analysisService.stop().catch(() => {});
       await new Promise(resolve => result.server.close(resolve));
       dataLease?.release();
       throw error;
     }
   }
-  const localUrl = `http://localhost:${PORT}`;
+  const localUrl = `http://127.0.0.1:${PORT}`;
   console.log(`===================================================`);
   console.log(`🎬 Video Roulette v${APP_VERSION} ${result.reused ? 'is already running' : 'Server is running'}!`);
   console.log(`🔗 Local URL: ${localUrl}`);
