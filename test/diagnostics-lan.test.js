@@ -3,22 +3,67 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
 const { createLanAnalysis, sendDiagnosticReports, sendRemoteAnalysis } = require('../lib/lan-analysis');
 const { createDiagnosticsStore } = require('../lib/diagnostics');
 const { httpFixtureResponse: fetch } = require('./http-json-fixture');
 const code = 'owned-diagnostic-connection-code-123456';
 
-async function fixture(t, { processPackage, seed } = {}) {
+async function fixture(t, { processPackage, seed, diagnosticFs } = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'videorandom-diagnostics-lan-'));
   if (seed) await seed(dataDir);
-  const diagnosticsStore = createDiagnosticsStore({ dataDir });
+  const diagnosticsStore = createDiagnosticsStore({ dataDir, fsImpl: diagnosticFs });
   const host = createLanAnalysis({ dataDir, diagnosticsStore, connectionStore: { getHostCode: async () => code },
     processPackage: processPackage || (async pkg => pkg.record) });
+  t.after(async () => { await host.stop(); await diagnosticsStore.flush(); await fs.rm(dataDir, { recursive: true, force: true }); });
   const state = await host.start({ host: '127.0.0.1', port: 0 });
   const remoteUrl = 'http://127.0.0.1:' + state.port;
-  t.after(async () => { await host.stop(); await diagnosticsStore.flush(); await fs.rm(dataDir, { recursive: true, force: true }); });
   return { host, dataDir, diagnosticsStore, remoteUrl };
 }
+
+test('LAN restores jobs and completes new durable uploads while historical diagnostics are blocked', { timeout: 16000 }, async t => {
+  const legacyId = '8'.repeat(32), sourceId = '9'.repeat(32);
+  let release, indexing = false, indexed = false;
+  const history = new Promise(resolve => { release = resolve; });
+  const diagnosticFs = { ...fs, async readdir(directory, ...args) {
+    if (path.basename(directory) === 'events') {
+      indexing = true;
+      await history;
+      indexed = true;
+    }
+    return fs.readdir(directory, ...args);
+  } };
+  try {
+    const f = await Promise.race([fixture(t, { diagnosticFs, seed: async dataDir => {
+      const dir = path.join(dataDir, 'remote', 'jobs', legacyId);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'terminal.json'), JSON.stringify({ schemaVersion: 1, id: legacyId,
+        status: 'cancelled', stage: '분석 중지됨', percent: 0, error: '', result: null, originalFrames: [],
+        createdAt: '2026-01-01T00:00:00Z', finishedAt: '2026-01-01T00:00:10Z' }));
+    } }), delay(6000, null, { ref: false })]);
+    assert(f, 'LAN startup must not wait for the historical diagnostics scan');
+    const previous = await fetch(f.remoteUrl + '/v1/jobs/' + legacyId, { headers: { Authorization: 'Bearer ' + code } });
+    assert.equal((await previous.json()).status, 'cancelled');
+    let receipt;
+    const record = { id: sourceId, name: 'owned-startup.mp4', ext: 'MP4', duration: 10, hasAudio: false, frames: [],
+      transcriptSource: 'sidecar:srt', transcriptLanguage: 'ja', transcript: [{ start: 1, end: 2, text: '合成の案内' }] };
+    await sendRemoteAnalysis(record, { remoteUrl: f.remoteUrl, connectionCode: code, dataDir: f.dataDir, operation: 'translation-only',
+      subtitleLanguage: 'ko', subtitleQuality: 'fast', signal: AbortSignal.timeout(6000), onRemoteJobAccepted: value => { receipt = value; } });
+    assert.equal(indexing, true);
+    assert.equal(indexed, false);
+    const accepted = await fetch(f.remoteUrl + '/v1/uploads/' + receipt.serverJobId, { headers: { Authorization: 'Bearer ' + code } });
+    const body = await accepted.json();
+    assert.equal(body.phase, 'accepted');
+    assert.equal(body.job.status, 'completed');
+    const durable = JSON.parse(await fs.readFile(path.join(f.dataDir, 'remote', 'jobs', receipt.serverJobId, 'terminal.json'), 'utf8'));
+    assert.equal(durable.status, 'completed');
+    release();
+    const { events } = await f.diagnosticsStore.query();
+    assert(events.some(event => event.jobId === legacyId && event.event === 'imported_terminal'));
+    assert(events.some(event => event.jobId === receipt.serverJobId && event.code === 'LAN_UPLOAD_ACCEPTED'));
+    assert(events.some(event => event.jobId === receipt.serverJobId && event.event === 'completed'));
+  } finally { release(); }
+});
 
 test('authenticated idempotent reports retain only technical fields and the actual peer IP', async t => {
   const f = await fixture(t);

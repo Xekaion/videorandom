@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "updateProtocol": 1,
-  "version": "1.9.48",
+  "version": "1.9.49",
   "asset": {
-    "url": "https://raw.githubusercontent.com/Xekaion/videorandom/v1.9.48/videorandom.exe",
-    "sha256": "2e989e903796f47af38d04859da3692492168ea593e1cfbf129134b62921cd41",
-    "sizeBytes": 99836910
+    "url": "https://raw.githubusercontent.com/Xekaion/videorandom/v1.9.49/videorandom.exe",
+    "sha256": "b87d7c33e8d43c2d66283b409032cbcbb3e33719184e22333fd7712ac81be0bd",
+    "sizeBytes": 99840551
   }
 }

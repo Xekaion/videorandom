@@ -195,9 +195,10 @@ async function client(t, dataDir, analyzeVideo, exporter) {
   const app = express(); app.use(express.json()); app.use('/api/analysis', service.router);
   const server = await new Promise(resolve => { const candidate = app.listen(0, '127.0.0.1', () => resolve(candidate)); });
   t.after(async () => { await service.stop(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); });
-  const request = (endpoint, body, method = body === undefined ? 'GET' : 'POST') => fetch(`http://127.0.0.1:${server.address().port}/api/analysis` + endpoint,
+  const base = `http://127.0.0.1:${server.address().port}/api/analysis`;
+  const request = (endpoint, body, method = body === undefined ? 'GET' : 'POST') => fetch(base + endpoint,
     { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-  return { service, lan, request, paths };
+  return { service, lan, request, paths, base };
 }
 const localTerminal = (f, id) => until(async () => (await f.request('/jobs/' + id)).json(), job => !['running', 'cancelling'].includes(job.status));
 
@@ -279,26 +280,33 @@ test('a disconnected edit request still keeps its unfinished durable save busy d
   const accepted = await (await f.request('/jobs', { files: [f.paths[0]] })).json();
   const done = await localTerminal(f, accepted.id), entered = gate(), release = gate();
   const open = fs.open;
-  t.after(() => { release.release(); fs.open = open; });
   fs.open = async (filename, ...args) => {
     if (path.dirname(filename) === path.join(dataDir, 'results')) { entered.release(); await release.promise; }
     return open(filename, ...args);
   };
-  const controller = new AbortController();
-  // request() intentionally has no arbitrary signal parameter; this one owned
-  // PUT uses the existing fixture's app port obtained from its config response.
-  const probe = await f.request('/config');
-  const url = new URL(probe.url); url.pathname = '/api/analysis/results/' + done.results[0].id;
-  const editing = fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plot: '완료까지 보존할 합성 수정' }), signal: controller.signal }).catch(error => error);
-  await entered.promise; controller.abort(); await editing;
-  await f.service.prepareUpdate();
-  assert.equal(f.service.getUpdateStatus().busy, true);
-  assert.ok(f.service.getUpdateStatus().mutating > 0);
-  await assert.rejects(f.service.finishUpdate(), { status: 409 });
-  release.release();
-  await until(() => !f.service.getUpdateStatus().busy);
-  const saved = JSON.parse(await fs.readFile(path.join(dataDir, 'results', done.results[0].id + '.json'), 'utf8'));
-  assert.equal(saved.plot, '완료까지 보존할 합성 수정');
+  try {
+    // A native HTTP request can close its socket after the save enters the gate.
+    const body = JSON.stringify({ plot: '완료까지 보존할 합성 수정' });
+    const request = http.request(f.base + '/results/' + done.results[0].id, { method: 'PUT', agent: false,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, response => response.resume());
+    request.on('error', () => {});
+    const closed = new Promise(resolve => request.once('close', resolve));
+    request.setTimeout(5000, () => request.destroy());
+    request.end(body);
+    await Promise.race([entered.promise, closed.then(() => { throw new Error('PUT closed before opening its result'); })]);
+    request.destroy();
+    await closed;
+    assert.equal(f.service.getUpdateStatus().busy, true);
+    assert.ok(f.service.getUpdateStatus().mutating > 0);
+    // The real updater observes the pending save before preparing its drain.
+    await assert.rejects(f.service.finishUpdate(), { status: 409 });
+    const preparing = f.service.prepareUpdate();
+    release.release();
+    await preparing;
+    await until(() => !f.service.getUpdateStatus().busy);
+    const saved = JSON.parse(await fs.readFile(path.join(dataDir, 'results', done.results[0].id + '.json'), 'utf8'));
+    assert.equal(saved.plot, '완료까지 보존할 합성 수정');
+  } finally { release.release(); fs.open = open; }
 });
 
 test('local drain waits for an in-flight workbook and refuses managed exit after failed result persistence', async t => {
