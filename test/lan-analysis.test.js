@@ -7,6 +7,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { httpFixtureResponse } = require('./http-json-fixture');
 const { createLanAnalysis, sendRemoteAnalysis, checkRemoteServer, privateAddress, validateRemoteUrl, resolveRemoteUrl, validateMetadata } = require('../lib/lan-analysis');
+const { AUDIO_CHUNK_BYTES, AUDIO_UPLOAD_CAPABILITY } = require('../lib/lan-audio-upload');
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
 const MP3 = Buffer.from('ID3tiny-transport-fixture');
@@ -134,7 +135,7 @@ test('relay starts only explicitly and requires private client plus bearer authe
   assert.ok(f.status.connectionCode.length >= 24);
   const status = await (await f.request('/v1/status')).json();
   assert.deepEqual(status, { ready: true, protocol: 1, appVersion: require('../package.json').version, active: 0, queued: 0,
-    storage: { known: false, availableBytes: null, requiredBytes: 32 * 1024 * 1024, reserveBytes: 512 * 1024 * 1024, ok: true }, capabilities: ['timed-subtitles-v1', 'subtitle-quality-v1', 'subtitle-quality-v2', 'subtitle-quality-v3', 'subtitle-translation-only-v1', 'managed-update-v1', 'diagnostics-v1', 'original-frame-fingerprints-v1', 'turbo-subtitles-v1', 'sparse-subtitles-v1', 'upload-receipts-v1', 'subtitle-saved-progress-v1', 'large-audio-upload-v1'] });
+    storage: { known: false, availableBytes: null, requiredBytes: 32 * 1024 * 1024, reserveBytes: 512 * 1024 * 1024, ok: true }, capabilities: ['timed-subtitles-v1', 'subtitle-quality-v1', 'subtitle-quality-v2', 'subtitle-quality-v3', 'subtitle-translation-only-v1', 'managed-update-v1', 'diagnostics-v1', 'original-frame-fingerprints-v1', 'turbo-subtitles-v1', 'sparse-subtitles-v1', 'upload-receipts-v1', 'subtitle-saved-progress-v1', 'large-audio-upload-v1', AUDIO_UPLOAD_CAPABILITY] });
   assert.equal(JSON.stringify(status).includes(f.status.connectionCode), false);
   assert.equal((await httpFixtureResponse(f.base + '/v1/status')).status, 401);
   assert.equal((await f.request('/v1/status', { headers: { Authorization: 'Bearer ' + 'x'.repeat(32) } })).status, 401);
@@ -449,6 +450,21 @@ test('LAN streams lossless audio beyond the previous file and request limits and
     } finally { await input.close(); }
     return { ...record, status: 'completed', summary: '장편 음성 전송 확인' };
   });
+  const offsets = [];
+  const respond = f.service.app.response.json;
+  let dropped = false;
+  f.service.app.response.json = function (body) {
+    if (this.req.method === 'PUT' && this.req.path.startsWith('/v1/audio/')) {
+      const offset = Number(this.req.get('X-VideoRandom-Audio-Offset'));
+      offsets.push(offset);
+      if (offset === AUDIO_CHUNK_BYTES && !dropped) {
+        dropped = true;
+        this.destroy();
+        return this;
+      }
+    }
+    return respond.call(this, body);
+  };
   const id = '6'.repeat(32), frames = path.join(f.dataDir, 'frames', id), audioPath = path.join(f.dataDir, 'large.flac');
   await fs.mkdir(frames, { recursive: true });
   await fs.writeFile(path.join(frames, 'frame_001.jpg'), JPEG);
@@ -463,11 +479,35 @@ test('LAN streams lossless audio beyond the previous file and request limits and
   });
   assert.equal(result.summary, '장편 음성 전송 확인');
   assert.equal(processed, 1);
+  assert.deepEqual(offsets.slice(0, 4), [0, AUDIO_CHUNK_BYTES, AUDIO_CHUNK_BYTES, AUDIO_CHUNK_BYTES * 2]);
   assert(receipt.capabilities.includes('large-audio-upload-v1'));
   const upload = await (await f.request('/v1/uploads/' + receipt.serverJobId)).json();
   assert.equal(upload.phase, 'accepted');
   assert(upload.expectedBytes > audioBytes);
   assert.equal(upload.receivedBytes, upload.expectedBytes);
+  assert.deepEqual(await fs.readdir(path.join(f.dataDir, 'remote', 'audio-staging')), []);
+});
+
+test('an incomplete chunk body leaves the last durable audio offset unchanged', async t => {
+  const f = await fixture(t);
+  const id = '7'.repeat(32), route = '/v1/audio/' + id;
+  const first = Buffer.alloc(AUDIO_CHUNK_BYTES), last = Buffer.alloc(128 * 1024, 42);
+  FLAC.copy(first);
+  const headers = { 'Content-Type': 'application/octet-stream', 'X-VideoRandom-Audio-Format': 'flac',
+    'X-VideoRandom-Audio-Bytes': String(first.length + last.length) };
+  const put = (offset, body) => f.request(route, { method: 'PUT', headers: { ...headers, 'X-VideoRandom-Audio-Offset': String(offset) }, body });
+  assert.deepEqual(await (await put(0, first)).json(), { received: first.length });
+  const interrupted = http.request(f.base + route, { method: 'PUT', agent: false, headers: { ...f.headers, ...headers,
+    'X-VideoRandom-Audio-Offset': String(first.length), 'Content-Length': String(last.length) } });
+  interrupted.on('error', () => {});
+  const closed = new Promise(resolve => interrupted.once('close', resolve));
+  await new Promise(resolve => interrupted.write(last.subarray(0, 4096), resolve));
+  interrupted.destroy();
+  await closed;
+  const staged = path.join(f.dataDir, 'remote', 'audio-staging', id + '.audio');
+  assert.equal((await fs.stat(staged)).size, first.length);
+  assert.deepEqual(await (await put(first.length, last)).json(), { received: first.length + last.length });
+  assert.equal((await fs.stat(staged)).size, first.length + last.length);
 });
 
 test('discarding invalid returned cues also clears the full-transcription proof', async t => {
