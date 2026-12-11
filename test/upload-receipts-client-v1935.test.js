@@ -24,6 +24,7 @@ async function fixture(t, options = {}) {
     if (req.headers.authorization !== 'Bearer ' + CODE) { res.writeHead(401); res.end('{}'); return; }
     if (req.url === '/v1/status') {
       calls.statuses++;
+      if (calls.statuses === 1 && options.initialStatus) { res.writeHead(options.initialStatus); res.end('{}'); return; }
       if (calls.statuses > 1 && options.healthStatus) { res.writeHead(options.healthStatus); res.end('{}'); return; }
       if (calls.statuses > 1 && options.healthDrop) { res.destroy(); return; }
       res.end(JSON.stringify({ ready: options.healthy !== false || calls.statuses === 1, protocol: 1,
@@ -32,6 +33,7 @@ async function fixture(t, options = {}) {
     }
     if (req.url === '/v1/jobs' && req.method === 'POST') {
       calls.posts++; uploadId = req.headers['x-videorandom-upload-id']; expectedBytes = Number(req.headers['content-length']);
+      if (options.completePostStatus) { res.writeHead(options.completePostStatus); res.end('{}'); return; }
       if (options.postStatus) {
         res.writeHead(options.postStatus, { 'Content-Length': '100' });
         // Flush a real response fragment before dropping the body. Closing on
@@ -86,6 +88,23 @@ test('a lost 202 response reads its durable upload receipt and receives the same
   assert.equal(f.accepted.length, 1); assert.match(f.accepted[0].serverJobId, /^[a-f0-9]{32}$/);
   assert.equal(f.accepted[0].recordId, f.record.id);
   assert.doesNotMatch(JSON.stringify([f.diagnostics, f.progress]), /PRIVATE_UPLOAD_PAYLOAD|Bearer|owned-upload-client-fixture/);
+});
+
+test('HTTP 408 retries the status read and checks durable acceptance after POST without posting twice', async t => {
+  const f = await fixture(t, { initialStatus: 408, completePostStatus: 408 });
+  const result = await f.send();
+  assert.equal(result.summary, '합성 열차 안내');
+  assert.equal(f.calls.statuses, 2);
+  assert.equal(f.calls.lookups, 1);
+  assert.equal(f.calls.posts, 1);
+});
+
+test('HTTP 408 with no accepted receipt stays a timeout and never repeats an ambiguous POST', async t => {
+  const f = await fixture(t, { completePostStatus: 408, phase: 'interrupted' });
+  await assert.rejects(f.send(), { code: 'LAN_REQUEST_TIMEOUT', statusCode: 408 });
+  assert.equal(f.calls.posts, 1);
+  assert.equal(f.calls.lookups, 1);
+  assert.equal(f.accepted.length, 0);
 });
 
 for (const options of [{ phase: 'interrupted' }, { phase: 'receiving' }, { legacy: true }, { lookupStatus: 404 }, { lookupDrop: true }]) {

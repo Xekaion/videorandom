@@ -1,6 +1,6 @@
 {
   "name": "videorandom",
-  "version": "1.9.51",
+  "version": "1.9.52",
   "description": "Video Roulette - Premium Random Video Picker for Windows",
   "main": "server.js",
   "bin": "server.js",

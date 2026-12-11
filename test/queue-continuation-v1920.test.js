@@ -279,6 +279,36 @@ test('a malformed-video failure is saved as failed and does not block the next i
   assert((await queue(f)).fileIssues.items.some(issue => issue.recordId === record.id && issue.code === 'MEDIA_INVALID'));
 });
 
+for (const [message, metadata, issue] of [
+  ['read ECONNRESET', { code: 'ECONNRESET' }, 'NETWORK_UNREACHABLE'],
+  ['분석 서버 요청 실패 (408)', { code: 'LAN_REQUEST_TIMEOUT', statusCode: 408 }, 'LAN_REQUEST_TIMEOUT'],
+  ['분석 서버에서 이 작업이 중지되었습니다.', { code: 'ANALYSIS_CANCELLED' }, 'ANALYSIS_CANCELLED']
+]) test(`a saved ${issue} consumes the failed video and starts the next entry automatically`, async t => {
+  const f = await fixture(t, { firstResult: () => { throw Object.assign(new Error(message), metadata); } });
+  await autoPair(f);
+  const q = await quiet(f);
+  assert.equal(q.paused, false);
+  assert.deepEqual(f.calls.map(({ path }) => path), f.files.slice(0, 2));
+  assert(q.fileIssues.items.some(item => item.name === path.basename(f.files[0]) && item.code === issue));
+});
+
+test('startup releases the old exact 408 pause without reprocessing the timed-out file', async t => {
+  const f = await fixture(t, { deferAutoStart: true });
+  const failed = { ...f.seeds[0], status: 'failed', error: '분석 서버 요청 실패 (408)',
+    analysisDiagnostic: { code: 'PROVIDER_UNKNOWN', httpStatus: 408, event: 'error', level: 'error' } };
+  await f.close();
+  await fs.writeFile(path.join(f.dataDir, 'results', failed.id + '.json'), JSON.stringify(failed));
+  await fs.writeFile(path.join(f.dataDir, 'auto-pick.json'), JSON.stringify({ schemaVersion: 1, enabled: true, paused: true,
+    pauseCause: { kind: 'attempt-failed', path: f.files[0], resultId: failed.id }, safeOptions: options,
+    entries: [{ path: f.files[1], source: 'manual', safeOptions: options }] }));
+  const reopened = await f.open();
+  await reopened.service.activateAutoAnalysis();
+  const q = await quiet(reopened);
+  assert.equal(q.paused, false);
+  assert.deepEqual(f.calls.map(({ path }) => path), [f.files[1]]);
+  assert(q.fileIssues.items.some(item => item.recordId === failed.id && item.code === 'LAN_REQUEST_TIMEOUT'));
+});
+
 test('an interrupted source audit with no shared failure remains partial and does not stop another video', async t => {
   const f = await fixture(t, { firstResult: file => {
     const record = incomplete(file); record.subtitleError = null;
